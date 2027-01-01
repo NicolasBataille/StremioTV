@@ -17,7 +17,7 @@ struct PlaybackRequest: Identifiable {
     let name: String
     let poster: String?
     let videoId: String         // épisode courant (= metaId pour un film)
-    let resumeOffsetMs: UInt64   // position de reprise
+    var resumeOffsetMs: UInt64   // position de reprise
     let subtitles: [SubtitleItem]
     var episodeIds: [String] = []       // ordre des épisodes (pour « suivant »)
     var providerBase: String? = nil     // add-on ayant fourni le flux (réutilisé)

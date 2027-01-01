@@ -42,7 +42,8 @@ final class NativeEngine: NSObject, PlayerEngine {
     private var isStopped = false
     /// Voulu par la personne, même quand la vidéo attend le réseau.
     private var wantsPlayback = true
-    /// Dolby Vision sans image de repli : VLC en fausserait les couleurs.
+    /// Dolby Vision sans image de repli : VLC en fausserait les couleurs. D'après
+    /// le nom de la source d'abord, puis d'après le fichier.
     private var isDolbyVisionOnly = false
 
     /// MKV : flux, serveur, et début du flux dans le fichier.
@@ -57,6 +58,11 @@ final class NativeEngine: NSObject, PlayerEngine {
     var subtitleDelayMs = 0
     private var externalCues: [SubtitleCue] = []
     private var subtitleWork: Task<Void, Never>?
+    #if os(tvOS)
+    /// Écran mis dans le mode de la vidéo. Gardé : à la fermeture, la vue n'est
+    /// souvent déjà plus dans une fenêtre.
+    private weak var display: AVDisplayManager?
+    #endif
 
     override init() {
         super.init()
@@ -77,9 +83,15 @@ final class NativeEngine: NSObject, PlayerEngine {
     func load(_ request: PlaybackRequest) {
         self.request = request
         isDolbyVisionOnly = request.range == .dolbyVisionOnly
-        onEvent(.buffering)
         observe()
-        work = Task { [weak self] in
+        begin()
+    }
+
+    private func begin() {
+        guard let request else { return }
+        work?.cancel()
+        onEvent(.buffering)
+        let work = Task { [weak self] in
             do {
                 try await self?.open(request)
             } catch {
@@ -87,10 +99,12 @@ final class NativeEngine: NSObject, PlayerEngine {
                 self?.fail(isSourceDown: Self.isSourceDown(error))
             }
         }
+        self.work = work
         // Un serveur qui accepte la connexion puis ne répond plus.
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(30))
-            if let self, !self.hasStarted, self.wantsPlayback { self.fail(isSourceDown: !self.hasReachedSource) }
+            guard let self, self.work == work, !work.isCancelled, !self.hasStarted, self.wantsPlayback else { return }
+            self.fail(isSourceDown: !self.hasReachedSource)
         }
     }
 
@@ -116,20 +130,35 @@ final class NativeEngine: NSObject, PlayerEngine {
         let stream: MatroskaStream
         do {
             stream = try await MatroskaStream(reader: reader, canShowDolbyVision: Self.showsDolbyVision) { inbox.add($1, track: $0) }
-        } catch MatroskaStream.Failure.dolbyVisionOnly {
-            isDolbyVisionOnly = true
-            throw MatroskaStream.Failure.dolbyVisionOnly
+        } catch {
+            // Refusé pour une autre raison, son image ayant été examinée : elle a
+            // un repli, même si le nom de la source ne parle que de Dolby Vision.
+            switch error {
+            case MatroskaStream.Failure.dolbyVisionOnly: isDolbyVisionOnly = true
+            case MatroskaStream.Failure.unsupportedAudio, MatroskaStream.Failure.noKeyFrames, MatroskaFile.Failure.noIndex:
+                isDolbyVisionOnly = false
+            default: break
+            }
+            throw error
         }
         try Task.checkCancellation()
         isDolbyVisionOnly = stream.video.needsDolbyVision
         guard !isDolbyVisionOnly || Self.decodesDolbyVision else { throw MatroskaStream.Failure.dolbyVisionOnly }
         self.stream = stream
         timeline.tracks = stream.subtitleTracks
-        let preferred = PlaybackPreferences().audioLanguage
-        let chosen = stream.audioTracks.first { $0.language.map(LanguageNames.display) == preferred && preferred != nil }
-            ?? stream.audioTracks.first(where: \.isDefault) ?? stream.audioTracks.first
+        let preferences = PlaybackPreferences()
+        let usual = MatroskaStream.AudioChoice.first(of: stream.audioChoices, preferring: preferences.audioLanguage)
+        // La bonne langue dans un format que VLC seul décode passe avant le HDR,
+        // mais pas avant des couleurs justes.
+        guard usual != nil || stream.audioChoices.isEmpty || isDolbyVisionOnly else { throw MatroskaStream.Failure.unsupportedAudio }
+        let chosen = usual ?? stream.audioChoices.first(where: \.isReadable)
         if let chosen { await stream.select(audio: chosen.number) }
         audioId = chosen.map { Int32(clamping: $0.number) } ?? -1
+        // Sans choix de la personne : les passages en langue étrangère seulement.
+        if preferences.subtitleLanguage == nil, let language = chosen?.language,
+           let forced = timeline.readable.first(where: { $0.isForced && $0.language.map(LanguageNames.display) == language }) {
+            currentSubtitle = .embedded(Int32(clamping: forced.number))
+        }
         await matchDisplay(stream.video.formatDescription, rate: stream.video.frameRate)
         try await serve(stream, at: request?.resumeOffsetMs ?? 0)
     }
@@ -285,7 +314,12 @@ final class NativeEngine: NSObject, PlayerEngine {
             guard item === engine.player.currentItem else { return }
             engine.fail()
         }
-        on(UIApplication.didEnterBackgroundNotification) { engine, _ in engine.pause(); engine.statusChanged() }
+        on(UIApplication.didEnterBackgroundNotification) { engine, _ in
+            // Pas encore à l'écran : tout sera rouvert au retour (`wakeUp`).
+            guard engine.hasStarted else { engine.work?.cancel(); engine.player.pause(); return }
+            engine.pause()
+            engine.statusChanged()
+        }
         on(UIApplication.willEnterForegroundNotification) { engine, _ in engine.wakeUp() }
     }
 
@@ -312,6 +346,7 @@ final class NativeEngine: NSObject, PlayerEngine {
             hasStarted = true
             onEvent(.playing)
         }
+        timeline.collect(Int64(currentMs) + (stream?.originMs ?? 0))
         subtitleView.videoRect = surface.playerLayer.videoRect
         showSubtitles()
         if player.timeControlStatus != .waitingToPlayAtSpecifiedRate, seekTarget == nil { onEvent(.time) }
@@ -319,7 +354,8 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     /// Le système coupe les serveurs d'une app endormie : on en relance un.
     private func wakeUp() {
-        guard let stream, let server, hasStarted else { return }
+        guard hasStarted else { return hasFailed ? () : begin() }
+        guard let stream, let server else { return }
         let position = currentMs
         Task { [weak self] in
             if await server.isAlive { return }
@@ -331,8 +367,8 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     var audioTracks: [EngineTrack] {
         if let stream {
-            return stream.audioTracks.map {
-                EngineTrack(id: Int32(clamping: $0.number), language: $0.language.map(LanguageNames.display), name: $0.name)
+            return stream.audioChoices.filter { $0.isReadable || !isDolbyVisionOnly }.map {
+                EngineTrack(id: Int32(clamping: $0.number), language: $0.language, name: $0.name)
             }
         }
         if let options = groups.audio?.options {
@@ -349,6 +385,9 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     func selectAudio(_ id: Int32) {
         guard id != audioId else { return }
+        if let choice = stream?.audioChoices.first(where: { Int32(clamping: $0.number) == id }), !choice.isReadable {
+            return onEvent(.needsOther(audioId: id))
+        }
         audioId = id
         if let stream {
             // Une seule piste part avec l'image : on reprend le flux au même endroit.
@@ -366,8 +405,10 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     var subtitleTracks: [EngineTrack] {
         if stream != nil {
-            return timeline.readable.map {
-                EngineTrack(id: Int32(clamping: $0.number), language: $0.language.map(LanguageNames.display), name: $0.name)
+            // Complets d'abord : c'est eux que l'on veut en choisissant une langue.
+            return (timeline.readable.filter { !$0.isForced } + timeline.readable.filter(\.isForced)).map {
+                EngineTrack(id: Int32(clamping: $0.number), language: $0.language.map(LanguageNames.display), name: $0.name,
+                            isForced: $0.isForced)
             }
         }
         return (groups.subtitles?.options ?? []).enumerated().map {
@@ -422,6 +463,7 @@ final class NativeEngine: NSObject, PlayerEngine {
         // Un fichier déjà sur l'appareil s'ouvre avant que l'écran soit en place.
         for _ in 0 ..< 20 where surface.window == nil { try? await Task.sleep(for: .milliseconds(50)) }
         guard let format, let manager = surface.window?.avDisplayManager, manager.isDisplayCriteriaMatchingEnabled, !isStopped else { return }
+        display = manager
         manager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: rate, formatDescription: format)
         // L'écran devient noir un instant : le film commence après.
         try? await Task.sleep(for: .milliseconds(300))
@@ -431,7 +473,17 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     private func restoreDisplay() {
         #if os(tvOS)
-        surface.window?.avDisplayManager.preferredDisplayCriteria = nil
+        display?.preferredDisplayCriteria = nil
+        display = nil
+        #endif
+    }
+
+    /// Vidéo suivante par le même moteur : l'écran garde son mode, sinon il
+    /// s'éteindrait deux fois entre deux épisodes.
+    func handOverDisplay(to next: NativeEngine) {
+        #if os(tvOS)
+        next.display = display
+        display = nil
         #endif
     }
 }

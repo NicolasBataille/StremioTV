@@ -33,6 +33,8 @@ enum PlayerEngineEvent {
     case buffering, playing, paused, time, ended, stopped
     /// `canTryOther` : l'autre moteur a une chance d'y arriver.
     case failed(canTryOther: Bool)
+    /// Piste son choisie que seul l'autre moteur décode : il reprend au même endroit.
+    case needsOther(audioId: Int32)
 }
 
 struct EngineTrack {
@@ -41,4 +43,6 @@ struct EngineTrack {
     let language: String?
     /// Nom donné par le fichier, s'il apporte quelque chose.
     let name: String?
+    /// Sous-titres des seuls passages en langue étrangère.
+    var isForced = false
 }

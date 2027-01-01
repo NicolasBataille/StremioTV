@@ -12,6 +12,27 @@ actor MatroskaStream {
         fileprivate let originNs: Int64
     }
 
+    /// Piste son telle que le fichier la propose, lisible ici ou non.
+    struct AudioChoice: Sendable, Equatable {
+        let number: UInt64
+        /// Nom affichable.
+        let language: String?
+        let name: String?
+        let isDefault: Bool
+        /// Faux : DTS, TrueHD… que seul l'autre lecteur décode.
+        let isReadable: Bool
+
+        /// Piste à lancer : langue préférée, sinon celle du fichier. `nil` : cette
+        /// langue n'existe que dans un format illisible ici.
+        static func first(of all: [AudioChoice], preferring preferred: String?) -> AudioChoice? {
+            let usual = all.first(where: \.isDefault) ?? all.first
+            let wanted = preferred.flatMap { name in all.contains { $0.language == name } ? name : nil } ?? usual?.language
+            let readable = all.filter(\.isReadable)
+            let matching = wanted == nil ? readable : readable.filter { $0.language == wanted }
+            return matching.first(where: \.isDefault) ?? matching.first
+        }
+    }
+
     enum Failure: Error, Equatable {
         /// À laisser à l'autre lecteur.
         case unsupportedVideo, unsupportedAudio, noKeyFrames
@@ -28,6 +49,7 @@ actor MatroskaStream {
     private static let maximumNs: Int64 = 30_000_000_000
 
     nonisolated let audioTracks: [AudioTrack]
+    nonisolated let audioChoices: [AudioChoice]
     nonisolated let subtitleTracks: [MatroskaFile.Track]
     nonisolated let durationMs: UInt64
     /// Date, dans le fichier, du début du flux.
@@ -58,7 +80,7 @@ actor MatroskaStream {
             try await file.blocks(from: 0, to: min(2, file.keyFrames.count), reader: reader) { block, track in
                 if track.number == picture.number || track.kind == .audio, firsts[track.number] == nil, let frame = block.frames.first {
                     firsts[track.number] = (block.timeNs, frame)
-                    if firsts[picture.number] != nil, wanted.allSatisfy({ firsts[$0.number] != nil }) { throw Enough() }
+                    if firsts[picture.number] != nil, !file.hasIndex || wanted.allSatisfy({ firsts[$0.number] != nil }) { throw Enough() }
                 }
             }
         } catch is Enough {}
@@ -68,13 +90,19 @@ actor MatroskaStream {
         video = format
         isDolbyVision = format.dolbyVision != nil
         let fallback: Failure? = format.needsDolbyVision ? .dolbyVisionOnly : nil
+        guard file.hasIndex else { throw fallback ?? MatroskaFile.Failure.noIndex as Error }
         guard !wanted.isEmpty || !file.tracks.contains(where: { $0.kind == .audio }) else { throw fallback ?? .unsupportedAudio }
-        audioTracks = wanted.compactMap { track in
+        let readable: [AudioTrack] = wanted.compactMap { track in
             guard let (time, frame) = firsts[track.number], let format = AudioFormat(track, first: frame) else { return nil }
             return AudioTrack(number: track.number, language: track.language, name: track.name,
                               isDefault: track.isDefault, format: format, originNs: time)
         }
-        guard wanted.isEmpty || !audioTracks.isEmpty else { throw fallback ?? .unsupportedAudio }
+        guard wanted.isEmpty || !readable.isEmpty else { throw fallback ?? .unsupportedAudio }
+        audioTracks = readable
+        audioChoices = file.tracks.filter { $0.kind == .audio }.map { track in
+            AudioChoice(number: track.number, language: track.language.map(LanguageNames.display), name: track.name,
+                        isDefault: track.isDefault, isReadable: readable.contains { $0.number == track.number })
+        }
         subtitleTracks = file.tracks.filter { $0.kind == .subtitle && $0.isReadable }
 
         var segments: [Segment] = []

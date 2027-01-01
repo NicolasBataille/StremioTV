@@ -89,6 +89,39 @@ final class NativePlaybackTests: XCTestCase {
         } catch { XCTAssertEqual(error as? MatroskaFile.Failure, .noIndex) }
     }
 
+    /// Même refusé, le fichier dit s'il a une image de repli : avec, VLC peut le
+    /// lire ; sans, il en fausserait les couleurs.
+    func testRefusalTellsWhetherColorsWouldBeDistorted() async throws {
+        let cases: [(TestMovie, refusedAsDolbyVision: Bool)] = [
+            (TestMovie(dolbyVision: (5, 0), hasCues: false), true),
+            (TestMovie(hasDolbySettings: true, transfer: 2, hasCues: false), true),
+            (TestMovie(dolbyVision: (5, 0), audioCodec: "A_TRUEHD"), true),
+            (TestMovie(dolbyVision: (7, 6), hasDolbyLayer: true, hasCues: false), false),
+            (TestMovie(dolbyVision: (7, 6), hasDolbyLayer: true, audioCodec: "A_TRUEHD"), false),
+            (TestMovie(dolbyVision: (8, 1), audioCodec: "A_DTS"), false),
+        ]
+        for (index, (movie, isDolbyVision)) in cases.enumerated() {
+            do {
+                _ = try await stream(movie)
+                XCTFail("cas \(index) : aurait dû refuser")
+            } catch { XCTAssertEqual(error as? MatroskaStream.Failure == .dolbyVisionOnly, isDolbyVision, "cas \(index) : \(error)") }
+        }
+    }
+
+    /// Français en DTS-HD, anglais en AC-3 : le français ne disparaît pas.
+    func testLanguageOnlyTheOtherPlayerReadsIsNotReplaced() async throws {
+        let choices = try await stream(TestMovie(audioCodec: "A_DTS", englishCodec: "A_AC3")).audioChoices
+        XCTAssertEqual(choices.map(\.isReadable), [false, true])
+        let french = LanguageNames.display("fre"), english = LanguageNames.display("eng")
+        XCTAssertNil(MatroskaStream.AudioChoice.first(of: choices, preferring: french))
+        XCTAssertNil(MatroskaStream.AudioChoice.first(of: choices, preferring: nil), "sans préférence, la piste principale du fichier")
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: choices, preferring: english)?.number, 3)
+
+        let readable = try await stream(TestMovie()).audioChoices
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: readable, preferring: nil)?.number, 2)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: readable, preferring: "Klingon")?.number, 2, "langue absente : celle du fichier")
+    }
+
     // MARK: - Dolby Vision
 
     func testProfile5AsksForDolbyVisionOnly() async throws {
@@ -132,6 +165,11 @@ final class NativePlaybackTests: XCTestCase {
     }
 
     // MARK: - Fichiers abîmés
+
+    func testAbsurdColorsDoNotCrash() async throws {
+        let header = try await stream(TestMovie(transfer: .max)).header
+        XCTAssertNotNil(header.range(of: Data("nclx".utf8)))
+    }
 
     /// Un fichier corrompu échoue proprement : jamais de plantage.
     func testDamagedFilesNeverCrash() async throws {
@@ -283,6 +321,44 @@ final class RangeReaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(StubFileServer.requests.count, 9)
     }
 
+    /// Saut ailleurs dans le film : ce que plus personne n'attend ne ralentit pas la suite.
+    func testAbandonedReadStopsDownloading() async throws {
+        let reader = try makeReader()
+        _ = try await reader.read(at: 0, count: 10)
+        let before = StubFileServer.answers
+        StubFileServer.delay = 0.3
+        let reading = Task { try await reader.read(at: 2 << 20, count: 6 << 20) }
+        try await Task.sleep(for: .milliseconds(50))
+        reading.cancel()
+        let result = await reading.result
+        XCTAssertThrowsError(try result.get())
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertEqual(StubFileServer.answers, before, "tout ce qui était en route est interrompu")
+        StubFileServer.delay = 0
+        let after = try await reader.read(at: 2 << 20, count: 6 << 20)
+        XCTAssertEqual(after, StubFileServer.content[2 << 20 ..< 8 << 20], "et on peut y revenir")
+    }
+
+    func testSegmentAbandonedByThePlayerStopsDownloading() async throws {
+        StubFileServer.file = TestMovie(gap: 5 << 20).data
+        let stream = try await MatroskaStream(reader: makeReader(), canShowDolbyVision: false)
+        let server = try StreamServer(stream: stream) { _ in }
+        let address = try await server.start()
+        let segment = address.deletingLastPathComponent().appendingPathComponent("1.m4s")
+        let before = StubFileServer.answers
+        StubFileServer.delay = 0.3
+        let watching = Task { try await URLSession.shared.data(from: segment) }
+        try await Task.sleep(for: .milliseconds(100))
+        watching.cancel()
+        try await Task.sleep(for: .milliseconds(1_500))
+        XCTAssertEqual(StubFileServer.answers, before, "rien n'arrive plus pour un segment abandonné")
+        StubFileServer.delay = 0
+        let (data, _) = try await URLSession.shared.data(from: segment)
+        XCTAssertNotNil(MP4Segment(data), "le même morceau, redemandé, arrive entier")
+        XCTAssertGreaterThan(StubFileServer.answers, before + 1, "sinon le test ne prouve rien")
+        server.stop()
+    }
+
     func testServerThatCannotSliceIsReported() async throws {
         StubFileServer.ignoresRange = true
         do {
@@ -304,9 +380,9 @@ final class RangeReaderTests: XCTestCase {
 final class PlayerEngineChoiceTests: XCTestCase {
     private var positions: [UInt64] = []
 
-    private func makeCore(resumeAt: UInt64 = 90_000) throws -> (PlayerCoreController, native: FakeEngine, universal: FakeEngine, failures: () -> Int) {
+    private func makeCore(resumeAt: UInt64 = 90_000, url: String = "https://cdn.example/film.mkv") throws -> (PlayerCoreController, native: FakeEngine, universal: FakeEngine, failures: () -> Int) {
         var failed = 0
-        let request = PlaybackRequest(url: try XCTUnwrap(URL(string: "https://cdn.example/film.mkv")), metaId: "tt1", type: "movie", name: "Film",
+        let request = PlaybackRequest(url: try XCTUnwrap(URL(string: url)), metaId: "tt1", type: "movie", name: "Film",
                                       poster: nil, videoId: "tt1", resumeOffsetMs: resumeAt, subtitles: [], range: .hdr)
         let core = PlayerCoreController(request: request, events: PlayerEvents(onProgress: { _, position, _ in self.positions.append(position) }, onFailed: { failed += 1 }))
         let native = FakeEngine(), universal = FakeEngine()
@@ -346,6 +422,31 @@ final class PlayerEngineChoiceTests: XCTestCase {
         XCTAssertEqual(failures(), 1)
         XCTAssertEqual(positions.last, 5_000, "la source suivante reprend à l'image près")
     }
+
+    /// Un fichier téléchargé n'a pas d'autre source : l'autre moteur prend la suite.
+    func testDamagedDownloadGoesToTheOtherEngine() throws {
+        let (_, native, universal, failures) = try makeCore(resumeAt: 0, url: "file:///film.mkv")
+        native.onEvent(.playing)
+        (native.currentMs, native.durationMs) = (600_000, 7_200_000)
+        native.onEvent(.time)
+        native.onEvent(.failed(canTryOther: true))
+        XCTAssertEqual(universal.loaded.map(\.resumeOffsetMs), [600_000])
+        XCTAssertEqual(failures(), 0)
+    }
+
+    /// Piste que seul l'autre moteur décode : même endroit, et cette piste-là.
+    func testAudioOnlyTheOtherEngineReads() throws {
+        let (_, native, universal, failures) = try makeCore(resumeAt: 0)
+        native.onEvent(.playing)
+        (native.currentMs, native.durationMs) = (600_000, 7_200_000)
+        native.onEvent(.time)
+        native.onEvent(.needsOther(audioId: 3))
+        XCTAssertEqual(universal.loaded.map(\.resumeOffsetMs), [600_000])
+        universal.audioTracks = [2, 3].map { EngineTrack(id: $0, language: "Français", name: nil) }
+        universal.onEvent(.playing)
+        XCTAssertEqual(universal.selectedAudio, [3])
+        XCTAssertEqual(failures(), 0)
+    }
 }
 
 @MainActor
@@ -364,9 +465,10 @@ private final class FakeEngine: PlayerEngine {
     func pause() {}
     func seek(toMs target: UInt64) {}
     func stop() { isStopped = true }
-    let audioTracks: [EngineTrack] = []
+    var audioTracks: [EngineTrack] = []
     let currentAudioId: Int32 = -1
-    func selectAudio(_ id: Int32) {}
+    private(set) var selectedAudio: [Int32] = []
+    func selectAudio(_ id: Int32) { selectedAudio.append(id) }
     let subtitleTracks: [EngineTrack] = []
     let currentSubtitle = SubtitleOption.Kind.off
     func selectSubtitle(_ kind: SubtitleOption.Kind) {}

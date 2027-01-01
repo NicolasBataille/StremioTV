@@ -57,6 +57,8 @@ struct MatroskaFile: Sendable {
     private(set) var tracks: [Track] = []
     private(set) var durationNs: Int64 = 0
     private(set) var keyFrames: [KeyFrame] = []
+    /// Faux : seul le début du fichier peut être lu, pour savoir ce qu'il contient.
+    private(set) var hasIndex = true
     fileprivate(set) var scale: Int64 = 1_000_000
     fileprivate(set) var end: Int64 = .max
 
@@ -129,7 +131,10 @@ struct MatroskaFile: Sendable {
             previous = time
             keyFrames.append(KeyFrame(timeNs: time, cluster: keyFrames.isEmpty ? firstCluster : cue.cluster))
         }
-        guard !keyFrames.isEmpty, durationNs > 0 else { throw Failure.noIndex }
+        if keyFrames.isEmpty || durationNs <= 0 {
+            hasIndex = false
+            keyFrames = [KeyFrame(timeNs: 0, cluster: firstCluster)]
+        }
     }
 
     /// Date en nanosecondes ; `nil` au-delà de trente ans, valeur d'un fichier abîmé.

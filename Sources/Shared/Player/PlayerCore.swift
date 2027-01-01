@@ -23,6 +23,8 @@ class PlayerCoreController: UIViewController {
     private var didResume = false
     private(set) var hasRenderedFirstFrame = false
     private var didApplyPrefs = false
+    /// Piste son à retrouver en passant d'un moteur à l'autre.
+    private var wantedAudioId: Int32?
     private var lastReportedMs: UInt64 = 0
     /// Dernière position réelle : en fin de média, VLC remet la sienne à zéro.
     private var lastKnownMs: UInt64 = 0
@@ -98,6 +100,7 @@ class PlayerCoreController: UIViewController {
 
     private func install(_ next: PlayerEngine) {
         if engine !== next {
+            if let current = engine as? NativeEngine, let next = next as? NativeEngine { current.handOverDisplay(to: next) }
             engine.stop()
             engine.view.removeFromSuperview()
             engine = next
@@ -132,6 +135,7 @@ class PlayerCoreController: UIViewController {
 
     /// Charge et lit une requête (épisode courant ou suivant).
     func loadAndPlay(_ request: PlaybackRequest) {
+        wantedAudioId = nil
         if let native = makeNative(request) {
             load(request, with: native, isNative: true)
         } else {
@@ -157,6 +161,15 @@ class PlayerCoreController: UIViewController {
         onLoadNewRequest(request)
         spinner.startAnimating()
         engine.load(request)
+    }
+
+    /// L'autre moteur prend la suite, là où en est la vidéo.
+    private func continueWithUniversal() {
+        var request = currentRequest
+        if hasRenderedFirstFrame, isPositionTrusted { request.resumeOffsetMs = pendingSeekMs ?? lastKnownMs }
+        let arrived = externalSubtitles
+        load(request, with: makeUniversal(), isNative: false)
+        externalSubtitles = arrived
     }
 
     func togglePlayPause() {
@@ -228,7 +241,7 @@ class PlayerCoreController: UIViewController {
             subtitles.append(SubtitleOption(
                 id: Self.id(of: .embedded(track.id)),
                 language: track.language ?? "Intégrés",
-                source: track.language == nil ? "Piste \(offset + 1)" : "Intégré",
+                source: track.isForced ? "Passages étrangers" : track.language == nil ? "Piste \(offset + 1)" : "Intégré",
                 kind: .embedded(track.id)
             ))
         }
@@ -275,10 +288,13 @@ class PlayerCoreController: UIViewController {
 
     /// Remet les langues choisies la dernière fois, une fois la lecture démarrée.
     private func applyPreferredTracks() {
-        if let preferred = prefs.audioLanguage,
+        if let wanted = wantedAudioId, engine.audioTracks.contains(where: { $0.id == wanted }) {
+            engine.selectAudio(wanted)
+        } else if let preferred = prefs.audioLanguage,
            let match = engine.audioTracks.first(where: { $0.language == preferred }), match.id != engine.currentAudioId {
             engine.selectAudio(match.id)
         }
+        wantedAudioId = nil
         applyPreferredSubtitle()
     }
 
@@ -348,17 +364,19 @@ class PlayerCoreController: UIViewController {
         case .time:
             timeChanged()
         case .failed(let canTryOther):
-            // Avant la première image seulement : ensuite, la séance reprend la
-            // même source là où elle s'est arrêtée.
-            if canTryOther, !hasRenderedFirstFrame, isNative {
-                let arrived = externalSubtitles
-                load(currentRequest, with: makeUniversal(), isNative: false)
-                externalSubtitles = arrived
+            // Après la première image, la séance rouvre d'elle-même la source là où
+            // elle s'est arrêtée. Un fichier téléchargé n'a pas de séance.
+            if canTryOther, isNative, !hasRenderedFirstFrame || currentRequest.url.isFileURL {
+                continueWithUniversal()
             } else {
                 spinner.stopAnimating()
                 reportLastKnown()
                 events.onFailed()
             }
+        case .needsOther(let audioId):
+            reportProgress()
+            wantedAudioId = audioId
+            continueWithUniversal()
         case .ended:
             spinner.stopAnimating()
             if rejectsPlaceholder() {

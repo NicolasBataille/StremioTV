@@ -10,8 +10,10 @@ struct TestMovie {
     let pictures: [(timeMs: Int, data: Data)]
     let sounds: [Data]
 
+    /// `gap` : octets vides après chaque groupe d'images, pour que le film s'étale
+    /// comme un vrai.
     init(dolbyVision: (profile: UInt8, compatibility: UInt8)? = nil, hasDolbyLayer: Bool = false, hasDolbySettings: Bool = false,
-         transfer: UInt64 = 16, lacing: Lacing = .none, stripsHeader: Bool = false, audioCodec: String = "A_AC3", hasCues: Bool = true) {
+         transfer: UInt64 = 16, lacing: Lacing = .none, stripsHeader: Bool = false, audioCodec: String = "A_AC3", englishCodec: String? = nil, hasCues: Bool = true, gap: Int = 0) {
         func nal(_ type: UInt8, _ body: [UInt8]) -> Data { Data([0, 0, 0, UInt8(body.count + 2), type << 1, 1] + body) }
         func sound(_ track: UInt8, _ index: Int) -> Data {
             var frame = Data(hex: "0b77d6d80040ebf8") + Data(count: 120)       // 32 kbit/s : 128 octets
@@ -72,7 +74,8 @@ struct TestMovie {
             }
             let ordered = children.enumerated().sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }.map(\.element.data)
             // L'image clé en tête, comme dans un vrai fichier.
-            clusters.append(Self.element(0x1F43B675, Self.element(0xE7, uint: UInt64(start)) + ordered.reduce(Data(), +)))
+            clusters.append(Self.element(0x1F43B675, Self.element(0xE7, uint: UInt64(start)) + ordered.reduce(Data(), +))
+                + (gap > 0 ? Self.element(0xEC, Data(count: gap)) : Data()))
         }
 
         var video = Self.element(0xD7, uint: 1) + Self.element(0x83, uint: 1) + Self.element(0x86, Data("V_MPEGH/ISO/HEVC".utf8))
@@ -92,7 +95,7 @@ struct TestMovie {
             Self.element(0xAE, Self.element(0xD7, uint: number) + Self.element(0x83, uint: kind) + Self.element(0x86, Data(codec.utf8))
                 + Self.element(0x22B59C, Data(language.utf8)) + Self.element(0x88, uint: number == 2 ? 1 : 0))
         }
-        let tracks = Self.element(0x1654AE6B, Self.element(0xAE, video) + other(2, 2, audioCodec, "fre") + other(3, 2, audioCodec, "eng")
+        let tracks = Self.element(0x1654AE6B, Self.element(0xAE, video) + other(2, 2, audioCodec, "fre") + other(3, 2, englishCodec ?? audioCodec, "eng")
             + other(4, 17, "S_TEXT/UTF8", "fre"))
         let info = Self.element(0x1549A966, Self.element(0x2AD7B1, uint: 1_000_000) + Self.element(0x4489, uint: (10_000.0).bitPattern))
 
@@ -207,14 +210,21 @@ final class StubFileServer: URLProtocol {
     nonisolated(unsafe) private static var log: [String] = []
     nonisolated(unsafe) private static var remainingFailures = 0
     nonisolated(unsafe) static var ignoresRange = false
+    /// Servi à la place de `content`.
+    nonisolated(unsafe) static var file: Data?
+    nonisolated(unsafe) static var delay: TimeInterval = 0
 
+    /// Réponses menées à terme, sans que le client s'en aille avant.
+    nonisolated(unsafe) private static var completed = 0
+    static var answers: Int { lock.withLock { completed } }
     static var requests: [String] { lock.withLock { log } }
     static var failures: Int { get { lock.withLock { remainingFailures } } set { lock.withLock { remainingFailures = newValue } } }
-    static func reset() { lock.withLock { log = []; remainingFailures = 0; ignoresRange = false } }
+    static func reset() { lock.withLock { log = []; remainingFailures = 0; ignoresRange = false; file = nil; delay = 0; completed = 0 } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    private var isStopped = false
+    override func stopLoading() { Self.lock.withLock { isStopped = true } }
 
     override func startLoading() {
         guard let url = request.url else { return }
@@ -226,16 +236,24 @@ final class StubFileServer: URLProtocol {
             return true
         }
         let bounds = range.dropFirst(6).split(separator: "-").compactMap { Int($0) }
-        let total = Self.content.count
+        let content = Self.file ?? Self.content, total = content.count
         var headers: [String: String] = [:], body = Data(), status = 200
-        if fails { status = 503 } else if Self.ignoresRange || bounds.count != 2 { body = Self.content.prefix(1000) } else {
+        if fails { status = 503 } else if Self.ignoresRange || bounds.count != 2 { body = content.prefix(1000) } else {
             status = 206
-            body = Self.content[bounds[0] ... min(bounds[1], total - 1)]
+            body = content[bounds[0] ... min(bounds[1], total - 1)]
             headers["Content-Range"] = "bytes \(bounds[0])-\(bounds[1])/\(total)"
         }
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: body)
-        client?.urlProtocolDidFinishLoading(self)
+        nonisolated(unsafe) let loader = self       // le verrou garde `isStopped`, le reste ne change plus
+        let answer = body
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.delay) {
+            guard Self.lock.withLock({ () -> Bool in
+                if !loader.isStopped { Self.completed += 1 }
+                return !loader.isStopped
+            }) else { return }
+            loader.client?.urlProtocol(loader, didReceive: response, cacheStoragePolicy: .notAllowed)
+            loader.client?.urlProtocol(loader, didLoad: answer)
+            loader.client?.urlProtocolDidFinishLoading(loader)
+        }
     }
 }

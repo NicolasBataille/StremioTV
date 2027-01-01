@@ -23,6 +23,10 @@ actor RangeReader {
     private var size: Int64?
     private var blocks: [Int64: Task<Data, Error>] = [:]
     private var recent: [Int64] = []
+    /// Blocs encore en route, et qui attend chacun.
+    private var loading: Set<Int64> = []
+    private var waiting: [Int64: Set<Int>] = [:]
+    private var lastReader = 0
 
     init(url: URL, session: URLSession? = nil) {
         self.url = url
@@ -74,6 +78,10 @@ actor RangeReader {
     /// Seul le bloc attendu est redemandé, avec une pause qui s'allonge : un
     /// serveur en peine ne reçoit pas une rafale pour les blocs pris d'avance.
     private func block(_ index: Int64) async throws -> Data {
+        lastReader += 1
+        let reader = lastReader
+        waiting[index, default: []].insert(reader)
+        defer { leave(index, reader) }
         var attempt = 0
         while true {
             let wasAhead = blocks[index] != nil
@@ -84,7 +92,9 @@ actor RangeReader {
                 for next in index + 1 ... index + Int64(Self.readAhead) where next <= last { _ = load(next) }
             }
             do {
-                return try await task.value
+                return try await withTaskCancellationHandler { try await task.value } onCancel: {
+                    Task { await self.abandon(index, by: reader) }
+                }
             } catch {
                 if blocks[index] == task { blocks[index] = nil }
                 try Task.checkCancellation()
@@ -100,12 +110,32 @@ actor RangeReader {
         }
     }
 
+    private func leave(_ index: Int64, _ reader: Int) {
+        waiting[index]?.remove(reader)
+        if waiting[index]?.isEmpty == true { waiting[index] = nil }
+    }
+
+    /// Ce lecteur est parti ailleurs dans le film : ce que personne d'autre
+    /// n'attend ne doit pas ralentir la suite.
+    private func abandon(_ index: Int64, by reader: Int) {
+        guard waiting[index]?.contains(reader) == true else { return }
+        leave(index, reader)
+        for block in index ... index + Int64(Self.readAhead) where loading.contains(block) && waiting[block] == nil {
+            blocks.removeValue(forKey: block)?.cancel()
+            recent.removeAll { $0 == block }
+        }
+    }
+
     private func load(_ index: Int64) -> Task<Data, Error> {
         recent.removeAll { $0 == index }
         recent.append(index)
         if let known = blocks[index] { return known }
         while recent.count > Self.kept { blocks.removeValue(forKey: recent.removeFirst())?.cancel() }
-        let task = Task { try await self.fetch(index) }
+        loading.insert(index)
+        let task = Task {
+            defer { self.loading.remove(index) }
+            return try await self.fetch(index)
+        }
         blocks[index] = task
         return task
     }

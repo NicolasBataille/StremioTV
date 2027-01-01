@@ -58,12 +58,17 @@ final class StreamServer: Sendable {
         }
     }
 
-    private func receive(on connection: NWConnection, _ pending: Data) {
+    /// Écoute aussi pendant qu'une réponse se prépare (`current`) : c'est le seul
+    /// moyen de savoir que le lecteur n'en veut plus (saut ailleurs, fermeture).
+    private func receive(on connection: NWConnection, _ pending: Data, current: Task<Void, Never>? = nil) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 << 10) { [weak self] data, _, isComplete, error in
-            guard let self, error == nil, let data, pending.count < 64 << 10 else { return connection.cancel() }
+            guard let self, error == nil, let data, pending.count < 64 << 10 else {
+                current?.cancel()
+                return connection.cancel()
+            }
             var request = pending + data
             guard let end = request.range(of: Data("\r\n\r\n".utf8)) else {
-                return isComplete ? connection.cancel() : self.receive(on: connection, request)
+                return self.receive(on: connection, request, current: current)
             }
             let head = String(decoding: request[..<end.lowerBound], as: UTF8.self)
             request.removeSubrange(..<end.upperBound)
@@ -73,20 +78,16 @@ final class StreamServer: Sendable {
             let path = String(parts[1]), isHead = parts[0] == "HEAD"
 
             let answer = Task {
+                await withTaskCancellationHandler { await current?.value } onCancel: { current?.cancel() }
+                guard !Task.isCancelled else { return }
                 let (status, type, body) = await self.answer(path)
                 guard !Task.isCancelled else { return }
                 let header = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\n\r\n"
                 connection.send(content: Data(header.utf8) + (isHead ? Data() : body), completion: .contentProcessed { error in
-                    if error != nil { connection.cancel() } else { self.receive(on: connection, rest) }
+                    if error != nil { connection.cancel() }
                 })
             }
-            // Le lecteur abandonne (saut ailleurs dans le film) : inutile de finir.
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .failed, .cancelled: answer.cancel()
-                default: break
-                }
-            }
+            self.receive(on: connection, rest, current: answer)
         }
     }
 

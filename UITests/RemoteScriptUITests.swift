@@ -21,7 +21,7 @@ final class RemoteScriptUITests: XCTestCase {
         let remote = XCUIRemote.shared
         let buttons: [String: XCUIRemote.Button] = [
             "up": .up, "down": .down, "left": .left, "right": .right,
-            "select": .select, "menu": .menu, "play": .playPause,
+            "select": .select, "menu": .menu, "play": .playPause, "home": .home,
         ]
         for step in script.split(separator: " ").map(String.init) {
             if let button = buttons[step] {
@@ -34,6 +34,8 @@ final class RemoteScriptUITests: XCTestCase {
                 Thread.sleep(forTimeInterval: 0.6)
             } else if step.hasPrefix("wait"), let seconds = Double(step.dropFirst(4)) {
                 Thread.sleep(forTimeInterval: seconds)
+            } else if step == "front" {
+                app.activate()
             } else if step.hasPrefix("type:") {
                 app.typeText(String(step.dropFirst(5)))
             } else if step.hasPrefix("shot:"), let shots {

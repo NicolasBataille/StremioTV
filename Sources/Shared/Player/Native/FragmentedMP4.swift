@@ -115,7 +115,7 @@ struct FragmentedMP4: Sendable {
             let color = video.color
             if let primaries = color.primaries, let transfer = color.transfer, let matrix = color.matrix {
                 entry.append(box("colr") {
-                    $0.ascii("nclx"); $0.u16(Int(primaries)); $0.u16(Int(transfer)); $0.u16(Int(matrix))
+                    $0.ascii("nclx"); $0.u16(Int(clamping: primaries)); $0.u16(Int(clamping: transfer)); $0.u16(Int(clamping: matrix))
                     $0.u8(color.isFullRange ? 0x80 : 0)
                 })
             }

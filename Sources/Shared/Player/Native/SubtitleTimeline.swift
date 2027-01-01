@@ -5,14 +5,18 @@ import Foundation
 /// `@unchecked` : tout passe par le verrou.
 final class SubtitleInbox: @unchecked Sendable {
     private let lock = NSLock()
-    private var blocks: [(track: UInt64, block: MatroskaFile.Block)] = []
+    private var entries: [(track: UInt64, entry: SubtitleTimeline.Entry)] = []
 
     func add(_ block: MatroskaFile.Block, track: UInt64) {
-        lock.withLock { blocks.append((track, block)) }
+        guard let data = block.frames.first else { return }
+        let start = block.timeNs / 1_000_000
+        // Copié : le bloc retiendrait en mémoire tout le morceau de fichier lu autour.
+        let entry = SubtitleTimeline.Entry(startMs: start, endMs: block.durationNs.map { start + $0 / 1_000_000 }, data: Data(data))
+        lock.withLock { entries.append((track, entry)) }
     }
 
-    func take() -> [(track: UInt64, block: MatroskaFile.Block)] {
-        lock.withLock { defer { blocks = [] }; return blocks }
+    func take() -> [(track: UInt64, entry: SubtitleTimeline.Entry)] {
+        lock.withLock { defer { entries = [] }; return entries }
     }
 }
 
@@ -29,7 +33,7 @@ struct SubtitleTimeline {
     /// Pistes que l'on sait afficher.
     var readable: [MatroskaFile.Track] { tracks.filter { Self.text.contains($0.codec) || $0.codec == Self.pictures } }
 
-    private struct Entry { let startMs: Int64; let endMs: Int64?; let data: Data }
+    struct Entry: Sendable { let startMs: Int64; let endMs: Int64?; let data: Data }
     private var entries: [UInt64: [Entry]] = [:]
     private var cache: (track: UInt64, key: [Int64], cues: [SubtitleCue])?
 
@@ -59,17 +63,17 @@ struct SubtitleTimeline {
         return cues
     }
 
-    private mutating func collect(_ nowMs: Int64) {
-        for (track, block) in inbox.take() {
-            guard let data = block.frames.first else { continue }
-            let start = block.timeNs / 1_000_000
-            let entry = Entry(startMs: start, endMs: block.durationNs.map { start + $0 / 1_000_000 }, data: Data(data))
+    /// Range ce qui est arrivé. À appeler sans cesse, même sans sous-titres à
+    /// l'écran : sinon ceux de tout le film s'entassent.
+    mutating func collect(_ nowMs: Int64) {
+        for (track, entry) in inbox.take() {
+            guard let codec = readable.first(where: { $0.number == track })?.codec else { continue }
             var list = entries[track] ?? []
-            let place = list.partitioningIndex { $0.startMs > start }
+            let place = list.partitioningIndex { $0.startMs > entry.startMs }
             // Un saut en arrière fait relire les mêmes blocs.
-            let twins = list[..<place].reversed().prefix { $0.startMs == start }
+            let twins = list[..<place].reversed().prefix { $0.startMs == entry.startMs }
             if !twins.contains(where: { $0.data == entry.data }) { list.insert(entry, at: place) }
-            if tracks.first(where: { $0.number == track })?.codec == Self.pictures {
+            if codec == Self.pictures {
                 list.removeFirst(list.partitioningIndex { $0.startMs > nowMs - Self.pictureMemoryMs })
             }
             entries[track] = list
