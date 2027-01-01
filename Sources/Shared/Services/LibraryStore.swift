@@ -159,7 +159,10 @@ final class LibraryStore {
     /// passe à l'épisode suivant déjà sorti, ou le titre quitte « Reprendre ».
     func finishPlayback(metaId: String, videoId: String, next: MetaVideo?) async {
         await change(metaId, orCreate: nil) { item in
-            guard item.state.videoId == videoId, item.progress >= SeriesGuide.creditsThreshold else { return false }
+            // Durée prise telle quelle : le lecteur a déjà écarté les clips d'erreur.
+            guard item.state.videoId == videoId, item.state.duration > 0,
+                  Double(item.state.timeOffset) >= Double(item.state.duration) * SeriesGuide.creditsThreshold
+            else { return false }
             item.finish(next: next)
             return true
         }

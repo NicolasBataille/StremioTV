@@ -58,8 +58,9 @@ struct SeriesGuide {
     }
 
     func progress(of video: MetaVideo) -> Double? {
-        guard let state, state.videoId == video.id, state.timeOffset > 1, state.duration > 0 else { return nil }
-        return min(1, Double(state.timeOffset) / Double(state.duration))
+        guard let state, state.videoId == video.id, state.timeOffset > 1, state.duration > 0,
+              !state.isErrorClip else { return nil }
+        return state.progress
     }
 
     private func isCurrentFinished(_ video: MetaVideo) -> Bool {
@@ -77,7 +78,7 @@ struct SeriesGuide {
     var target: Target? {
         if let current = videos.first(where: { $0.id == state?.videoId }), (state?.timeOffset ?? 0) > 0 {
             if !isCurrentFinished(current) {
-                let offset = state?.timeOffset ?? 0
+                let offset = state?.isErrorClip == true ? 0 : state?.timeOffset ?? 0
                 return Target(video: current, resumeMs: offset > 1 ? offset : 0)
             }
             if let next = nextReleased(after: current.id) { return Target(video: next, resumeMs: 0) }

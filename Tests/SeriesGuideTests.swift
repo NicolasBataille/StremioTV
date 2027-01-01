@@ -19,7 +19,7 @@ final class SeriesGuideTests: XCTestCase {
         ]
     }
 
-    private func state(_ videoId: String?, offset: UInt64 = 0, duration: UInt64 = 1000, watched: String? = nil) throws -> LibraryItemState {
+    private func state(_ videoId: String?, offset: UInt64 = 0, duration: UInt64 = 1_000_000, watched: String? = nil) throws -> LibraryItemState {
         var fields = ["\"timeOffset\":\(offset)", "\"duration\":\(duration)"]
         if let videoId { fields.append("\"video_id\":\"\(videoId)\"") }
         if let watched { fields.append("\"watched\":\"\(watched)\"") }
@@ -51,14 +51,14 @@ final class SeriesGuideTests: XCTestCase {
     }
 
     func testResumesCurrentEpisodeWhereItStopped() throws {
-        let guide = SeriesGuide(videos: videos, state: try state("tt1:1:1", offset: 400), now: now)
+        let guide = SeriesGuide(videos: videos, state: try state("tt1:1:1", offset: 400_000), now: now)
         XCTAssertEqual(guide.target?.video.id, "tt1:1:1")
-        XCTAssertEqual(guide.target?.resumeMs, 400)
+        XCTAssertEqual(guide.target?.resumeMs, 400_000)
         XCTAssertEqual(guide.state(of: guide.videos[0]), .inProgress(0.4))
     }
 
     func testFinishedEpisodeLeadsToTheNextOne() throws {
-        let guide = SeriesGuide(videos: videos, state: try state("tt1:1:1", offset: 950), now: now)
+        let guide = SeriesGuide(videos: videos, state: try state("tt1:1:1", offset: 950_000), now: now)
         XCTAssertEqual(guide.target, .init(video: guide.videos[1], resumeMs: 0))
         XCTAssertEqual(guide.state(of: guide.videos[0]), .watched)
     }

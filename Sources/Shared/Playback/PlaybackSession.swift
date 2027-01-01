@@ -358,7 +358,7 @@ final class PlaybackCenter {
                 play(meta, video: target.video, resumeMs: target.resumeMs)
             }
         } else {
-            play(meta, resumeMs: item.progress >= SeriesGuide.creditsThreshold ? 0 : item.state.timeOffset)
+            play(meta, resumeMs: item.resumeMs)
         }
     }
 

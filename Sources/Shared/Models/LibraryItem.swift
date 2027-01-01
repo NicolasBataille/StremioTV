@@ -38,9 +38,12 @@ struct LibraryItem: Codable, Sendable, Identifiable {
     }
 
     /// Progression 0…1 dans la vidéo courante.
-    var progress: Double {
-        guard state.timeOffset > 0, state.duration > 0 else { return 0 }
-        return min(1, Double(state.timeOffset) / Double(state.duration))
+    var progress: Double { state.timeOffset > 0 ? state.progress : 0 }
+
+    /// Où reprendre un film : au début s'il est arrivé au générique, ou si la
+    /// position est celle d'un clip d'erreur.
+    var resumeMs: UInt64 {
+        state.isErrorClip || progress >= SeriesGuide.creditsThreshold ? 0 : state.timeOffset
     }
 
     var isWatched: Bool { state.flaggedWatched > 0 }
@@ -63,6 +66,7 @@ struct LibraryItem: Codable, Sendable, Identifiable {
     /// « 42 min restantes », ou « Épisode suivant » quand il n'est pas entamé.
     var remainingLabel: String? {
         if type == "series", state.timeOffset == 1 { return "Épisode suivant" }
+        guard !state.isErrorClip else { return nil }
         return DurationLabel.remaining(offset: state.timeOffset, duration: state.duration)
     }
 
@@ -204,6 +208,16 @@ struct LibraryItemState: Codable, Sendable {
         "lastWatched", "timeWatched", "timeOffset", "overallTimeWatched", "timesWatched", "flaggedWatched",
         "duration", "video_id", "watched", "noNotif",
     ]
+
+    /// Position prise dans le clip d'erreur d'un add-on debrid (30 s environ),
+    /// enregistrée comme si c'était le titre par d'autres apps Stremio.
+    var isErrorClip: Bool { (1..<120_000).contains(duration) }
+
+    /// Part déjà vue, 0…1. Un clip d'erreur ne dit rien du titre.
+    var progress: Double {
+        guard duration > 0, !isErrorClip else { return 0 }
+        return min(1, Double(timeOffset) / Double(duration))
+    }
 
     init(lastWatched: String? = nil, timeWatched: UInt64 = 0, timeOffset: UInt64 = 0,
          overallTimeWatched: UInt64 = 0, timesWatched: UInt32 = 0, flaggedWatched: UInt32 = 0,

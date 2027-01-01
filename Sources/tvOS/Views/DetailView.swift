@@ -198,8 +198,7 @@ struct DetailView: View {
 
     private func resumeMs(_ guide: SeriesGuide) -> UInt64 {
         if isSeries { return guide.target?.resumeMs ?? 0 }
-        guard let saved, saved.state.timeOffset > 0, saved.progress < SeriesGuide.creditsThreshold else { return 0 }
-        return saved.state.timeOffset
+        return saved?.resumeMs ?? 0
     }
 
     // MARK: - Épisodes
