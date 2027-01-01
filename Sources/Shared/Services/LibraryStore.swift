@@ -21,6 +21,9 @@ final class LibraryStore {
     /// Faux sans compte : une clé peut rester dans le Trousseau (session non
     /// restaurée), l'invité ne doit pas écrire avec.
     @ObservationIgnored var usesAccount = true
+    /// Épisodes d'une série, dans l'ordre du champ `watched`. Regardée depuis
+    /// « Téléchargements » sans réseau, on ne les connaissait pas.
+    @ObservationIgnored var episodes: (_ metaId: String) async -> [String] = { _ in [] }
 
     @ObservationIgnored private let api: StremioAPIClient
     @ObservationIgnored private let readAuthKey: () -> String?
@@ -30,6 +33,8 @@ final class LibraryStore {
     /// Dernières versions acceptées par le compte : une réponse plus ancienne
     /// (partie avant, ou servie par une copie en retard) ne les remplace pas.
     @ObservationIgnored private var confirmed: [String: LibraryItem] = [:]
+    /// Quand le compte a accepté nos envois.
+    @ObservationIgnored private var acceptedAt: [String: Date] = [:]
     /// Changements affichés mais pas encore confirmés, par titre.
     @ObservationIgnored private var pending: [String: Int] = [:]
     @ObservationIgnored private var lastWrite: Task<Void, Never>?
@@ -88,7 +93,7 @@ final class LibraryStore {
         lastRefresh = Date()
         let received = Set(found.map(\.id))
         // Créés ici pendant la demande : la réponse ne les connaît pas encore.
-        let created = confirmed.values.filter { !received.contains($0.id) && $0.mtimeDate > asked }
+        let created = confirmed.values.filter { !received.contains($0.id) && acceptedAt[$0.id] ?? .distantPast > asked }
         let latest = (found.map(newest) + created).filter { pending[$0.id] == nil }
         for item in latest { confirmed[item.id] = item }
         items = latest.map { merged($0, unsent.changes(for: $0.id)) ?? $0 } + items.filter { pending[$0.id] != nil }
@@ -108,19 +113,22 @@ final class LibraryStore {
 
     private func sendUnsent() async {
         guard authKey != nil else { return }
-        for id in unsent.titles where pending[id] == nil {
+        for id in unsent.titles where pending[id] == nil && !Task.isCancelled {
             guard let last = unsent.changes(for: id).last else { continue }
             await send(id, upTo: last.id, isLive: false)
         }
         if !unsent.isEmpty { retryLater() }
     }
 
-    /// Avant une déconnexion, qui efface le journal. Sans réseau, on n'attend pas.
-    func sendBeforeLeaving() async {
+    /// Avant une déconnexion, qui efface le journal. Un compte muet ne retient
+    /// personne : au-delà du délai, on part sans attendre l'envoi en cours.
+    func sendBeforeLeaving(within delay: Duration = .seconds(5)) async {
         guard !unsent.isEmpty else { return }
-        let sending = Task { await sendUnsent() }
-        let limit = Task { try? await Task.sleep(for: .seconds(5)); sending.cancel() }
-        await sending.value
+        let (ended, signal) = AsyncStream<Void>.makeStream()
+        let sending = Task { await sendUnsent(); signal.finish() }
+        let limit = Task { try? await Task.sleep(for: delay); signal.finish() }
+        for await _ in ended {}
+        sending.cancel()
         limit.cancel()
     }
 
@@ -151,8 +159,10 @@ final class LibraryStore {
         var hasChanged = false
         for (index, change) in changes.enumerated() {
             if isLive, index == changes.count - 1 {
-                guard item.apply(change.action) else { continue }
-                item.mtime = DateParsing.nowString()
+                // À la date du changement, pas de l'envoi : ceux qui suivent, s'ils
+                // restent en attente, doivent rester plus récents que lui.
+                guard item.apply(change.action, at: change.date) else { continue }
+                item.mtime = DateParsing.nowString(max(change.date, accountDate.addingTimeInterval(0.001)))
                 hasChanged = true
             } else if item.replay(change, accountDate: accountDate) {
                 hasChanged = true
@@ -194,6 +204,7 @@ final class LibraryStore {
         if !keepingUnsent { unsent.removeAll() }
         items = []
         confirmed = [:]
+        acceptedAt = [:]
         lastRefresh = nil
         hasLoaded = false
     }
@@ -216,7 +227,8 @@ final class LibraryStore {
     ) async {
         await change(metaId, type: type, name: name, poster: poster, .progress(.init(
             videoId: videoId, startMs: timeOffsetMs, offsetMs: timeOffsetMs, durationMs: durationMs,
-            keepsPlace: keepingPlace, episodes: type == "series" ? WatchedField.order(videos) : []
+            keepsPlace: keepingPlace, episodes: type == "series" ? WatchedField.order(videos) : [],
+            origin: isRead(metaId) ? item(for: metaId)?.place ?? .init() : nil
         )))
     }
 
@@ -259,7 +271,7 @@ final class LibraryStore {
     }
 
     private func write(_ id: String, upTo number: Int, isLive: Bool, key: String) async {
-        let changes = unsent.changes(for: id, upTo: number)
+        var changes = unsent.changes(for: id, upTo: number)
         unsent.beginSending(changes.map(\.id))
         var isSettled = false
         defer {
@@ -273,6 +285,12 @@ final class LibraryStore {
         do { found = try await api.libraryItem(id, authKey: key) } catch { return }
         guard authKey == key else { return }
         let known = found.map(newest) ?? confirmed[id]
+        for index in changes.indices.dropLast(isLive ? 1 : 0) where changes[index].type == "series" {
+            guard case .progress(var viewing) = changes[index].action, viewing.episodes.isEmpty else { continue }
+            viewing.episodes = await episodes(id)
+            changes[index].action = .progress(viewing)
+        }
+        guard authKey == key else { return }
         // Illisible en partie : le réécrire effacerait ce qu'on n'a pas su lire.
         guard known?.isIntact ?? true, let item = merged(known, changes, isLive: isLive) else {
             isSettled = true
@@ -282,7 +300,7 @@ final class LibraryStore {
         let accepted = await api.libraryPut(authKey: key, items: [item])
         guard authKey == key else { return }      // déconnecté entre-temps
         isSettled = accepted
-        if accepted { confirmed[id] = item }
+        if accepted { confirmed[id] = item; acceptedAt[id] = Date() }
         if pending[id] == 1 { upsert(item) }
     }
 

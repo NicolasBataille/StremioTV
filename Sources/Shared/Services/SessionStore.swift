@@ -28,6 +28,15 @@ final class SessionStore {
     /// Adresse du compte, retenue pour l'afficher dès l'ouverture.
     private(set) var email: String?
 
+    init() {
+        library.episodes = { [repository] id in
+            let model = DetailViewModel()
+            await model.loadMeta(preview: MetaPreview(id: id, type: "series", name: "", poster: nil, posterShape: nil,
+                                                      background: nil, description: nil), addons: repository.addons)
+            return WatchedField.order(model.meta?.videos ?? [])
+        }
+    }
+
     var isReady: Bool { status == .loggedIn || status == .guest }
 
     /// Renvoie vers l'écran de connexion (depuis le mode invité).
@@ -92,7 +101,13 @@ final class SessionStore {
     func login(linkedKey key: String) async {
         status = .working
         errorMessage = nil
-        await finishLogin((try? await api.loginWithToken(key)) ?? AuthResponse(authKey: key, user: nil))
+        // Sans l'adresse, on ne saurait pas si c'est toujours le même compte, et
+        // ce qui attend d'être envoyé serait jeté : on insiste.
+        for attempt in 1...3 {
+            if let auth = try? await api.loginWithToken(key) { return await finishLogin(auth) }
+            if attempt < 3 { try? await Task.sleep(for: .seconds(attempt)) }
+        }
+        await finishLogin(AuthResponse(authKey: key, user: nil))
     }
 
     func continueAsGuest() {
@@ -102,10 +117,8 @@ final class SessionStore {
     }
 
     func logout() async {
-        if let key = keychain.get(authAccount) {
-            await library.sendBeforeLeaving()
-            await api.logout(authKey: key)
-        }
+        let key = keychain.get(authAccount)
+        if key != nil { await library.sendBeforeLeaving() }
         keychain.delete(authAccount)
         user = nil
         email = nil
@@ -113,6 +126,8 @@ final class SessionStore {
         repository.clearAccountAddons()
         library.clear()
         status = .loggedOut
+        // En dernier : un serveur muet ne retient pas l'écran.
+        if let key { await api.logout(authKey: key) }
     }
 
     /// Recharge la collection d'add-ons depuis le compte.

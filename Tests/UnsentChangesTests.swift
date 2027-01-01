@@ -190,7 +190,85 @@ final class UnsentChangesTests: XCTestCase {
         XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 5_000)
     }
 
+    /// Vu dans l'avion, puis ajouté à la bibliothèque depuis un autre appareil :
+    /// la date du titre a changé, pas sa position.
+    func testFilmAddedElsewhereKeepsThePositionReachedOffline() async {
+        let before: [String: Any] = ["timeOffset": 10_000, "duration": 200_000, "video_id": "tt1",
+                                     "lastWatched": "2026-05-01T00:00:00.000Z"]
+        for hasReadAccount in [true, false] {
+            StubAccount.isOffline = false
+            defaults.removePersistentDomain(forName: Self.suite)
+            put("tt1", "movie", inLibrary: false, before)
+            let store = makeStore()
+            if hasReadAccount { await store.refresh() }
+            StubAccount.isOffline = true
+            await watchFilm(store, [30_000, 50_000, 70_000])
+            StubAccount.isOffline = false
+            put("tt1", "movie", mtime: "2099-01-01T00:00:00.000Z", inLibrary: true, before)
+            await makeStore().refresh()
+            XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 70_000, "compte lu avant : \(hasReadAccount)")
+            XCTAssertEqual(StubAccount.items["tt1"]?["removed"] as? Bool, false)
+        }
+    }
+
+    /// Terminé ou retiré de « Reprendre » ailleurs : il n'y revient pas.
+    func testFilmClearedElsewhereDoesNotComeBack() async {
+        StubAccount.isOffline = true
+        await watchFilm(makeStore(), [30_000, 50_000])
+        StubAccount.isOffline = false
+        put("tt1", "movie", mtime: "2099-01-01T00:00:00.000Z",
+            ["timeOffset": 0, "duration": 200_000, "video_id": "tt1", "lastWatched": "2026-05-01T00:00:00.000Z"])
+        await makeStore().refresh()
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 0)
+    }
+
+    /// À la fermeture, position et « terminé » partent à la suite. App coupée entre
+    /// les deux : notre propre envoi ne doit pas faire passer « terminé » pour dépassé.
+    func testEndIsNotLostWhenOnlyThePositionWentThrough() async {
+        put("tt1", "movie", ["timeOffset": 170_000, "duration": 200_000, "video_id": "tt1"])
+        let store = makeStore()
+        await store.refresh()
+        StubAccount.acceptedPuts = 1
+        async let position: Void = watchFilm(store, [190_000])
+        async let end: Void = store.finishPlayback(metaId: "tt1", videoId: "tt1", next: nil)
+        _ = await (position, end)
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 190_000)
+        StubAccount.acceptedPuts = .max
+        await makeStore().refresh()
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 0, "le film quitte « Reprendre »")
+    }
+
+    /// Lancé depuis « Téléchargements » sans réseau : la liste des épisodes
+    /// manque, elle est demandée au moment de l'envoi.
+    func testDownloadedEpisodeSeenOfflineIsTicked() async {
+        StubAccount.isOffline = true
+        let store = makeStore()
+        for offset in stride(from: UInt64(20_000), through: 200_000, by: 20_000) {
+            await store.recordProgress(metaId: "tt2", type: "series", name: "Série", poster: nil, videoId: "tt2:1:2",
+                                       timeOffsetMs: offset, durationMs: 200_000)
+        }
+        StubAccount.isOffline = false
+        let restarted = makeStore()
+        let order = WatchedField.order(videos)
+        restarted.episodes = { $0 == "tt2" ? order : [] }
+        await restarted.refresh()
+        XCTAssertEqual(watchedOnAccount, ["tt2:1:2"])
+    }
+
     // MARK: Comptes
+
+    /// Un compte muet ne retient pas la personne qui se déconnecte.
+    func testLeavingDoesNotWaitForASilentAccount() async {
+        StubAccount.isOffline = true
+        let store = makeStore()
+        await watchFilm(store, [20_000])
+        await watchEpisode(store, 1, upTo: 20_000)
+        StubAccount.isOffline = false
+        StubAccount.isSilent = true
+        let start = Date()
+        await store.sendBeforeLeaving(within: .milliseconds(300))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
 
     func testNothingPassesFromOneAccountToAnother() async {
         StubAccount.isOffline = true
@@ -234,8 +312,14 @@ private final class StubAccount: URLProtocol {
     nonisolated(unsafe) static var puts = 0
     nonisolated(unsafe) static var isOffline = false
     nonisolated(unsafe) static var losesReplies = false
+    /// Ne répond jamais.
+    nonisolated(unsafe) static var isSilent = false
+    /// Envois acceptés avant la panne.
+    nonisolated(unsafe) static var acceptedPuts = Int.max
 
-    static func reset() { items = [:]; puts = 0; isOffline = false; losesReplies = false }
+    static func reset() {
+        items = [:]; puts = 0; isOffline = false; losesReplies = false; isSilent = false; acceptedPuts = .max
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -247,6 +331,7 @@ private final class StubAccount: URLProtocol {
     }
 
     private func answer(_ request: URLRequest) {
+        if Self.isSilent { return }
         guard let url = request.url, !Self.isOffline, let stream = request.httpBodyStream else {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
             return
@@ -261,6 +346,10 @@ private final class StubAccount: URLProtocol {
             let ids = body["ids"] as? [String] ?? []
             result = body["all"] as? Bool == true ? Array(Self.items.values) : ids.compactMap { Self.items[$0] }
         } else {
+            guard Self.puts < Self.acceptedPuts else {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
             Self.puts += 1
             for item in body["changes"] as? [[String: Any]] ?? [] {
                 if let id = item["_id"] as? String { Self.items[id] = item }

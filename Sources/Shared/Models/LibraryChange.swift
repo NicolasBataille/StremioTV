@@ -25,6 +25,14 @@ struct LibraryChange: Codable, Sendable {
         var keepsPlace = false
         /// Épisodes de la série, dans l'ordre du champ `watched`.
         var episodes: [String] = []
+        /// Où en était le titre avant cette lecture (`nil` si le compte n'était
+        /// pas lu) : s'il y est encore, personne n'a regardé la suite ailleurs.
+        var origin: Place?
+
+        struct Place: Codable, Sendable, Equatable {
+            var videoId: String?
+            var offsetMs: UInt64 = 0
+        }
 
         /// Deux positions plus éloignées viennent d'un saut, pas de la lecture.
         static let longestTick: UInt64 = 25_000
@@ -82,10 +90,10 @@ extension LibraryItem {
         }
     }
 
-    /// Applique un changement resté en attente. Si le titre a changé ailleurs
-    /// depuis (`accountDate`, sa date sur le compte), la position la plus récente
-    /// gagne ; il ne reste du nôtre que ce qui s'y ajoute : un épisode vu, un
-    /// titre ajouté ou retiré.
+    /// Applique un changement resté en attente. Si le titre a été regardé ailleurs
+    /// depuis, la position la plus récente gagne ; il ne reste du nôtre que ce qui
+    /// s'y ajoute : un épisode vu, un titre ajouté ou retiré. `accountDate` : date
+    /// du titre sur le compte, qui bouge aussi quand on l'ajoute ou le retire.
     mutating func replay(_ change: LibraryChange, accountDate: Date) -> Bool {
         // Les dates du compte s'arrêtent à la milliseconde. Égale : notre envoi
         // était passé, seule la réponse s'est perdue.
@@ -100,17 +108,33 @@ extension LibraryItem {
             removed = !isSaved
             temp = false
         case .progress(var viewing):
+            if isUntouched(since: change.date, origin: viewing.origin), recordProgress(viewing, now: change.date) { break }
             viewing.keepsPlace = false
             var ours = self
             guard type == "series", ours.recordProgress(viewing, now: change.date),
                   ours.state.watched != state.watched else { return false }
             state.watched = ours.state.watched
-        case .finished, .leftContinueWatching:
-            return false
+        case .finished:
+            // Vrai quelle que soit la date : le titre en est à ce générique.
+            guard apply(change.action) else { return false }
+        case .leftContinueWatching:
+            guard isUntouched(since: change.date, origin: nil) else { return false }
+            state.timeOffset = 0
         }
         mtime = DateParsing.nowString()
         return true
     }
+
+    /// Personne n'a déplacé la reprise depuis. Sans point de départ connu, on se
+    /// fie à la date du dernier visionnage ; à zéro après avoir été regardé, le
+    /// titre a été terminé ou retiré de « Reprendre ».
+    private func isUntouched(since date: Date, origin: LibraryChange.Viewing.Place?) -> Bool {
+        if let origin { return origin == place }
+        guard let watched = state.lastWatched.flatMap(DateParsing.date) else { return state.timeOffset == 0 }
+        return state.timeOffset > 0 && date.timeIntervalSince(watched) > 0.002
+    }
+
+    var place: LibraryChange.Viewing.Place { .init(videoId: state.videoId, offsetMs: state.timeOffset) }
 }
 
 /// Journal des changements pas encore acceptés par le compte. Écrit **avant**
