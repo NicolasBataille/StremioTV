@@ -69,6 +69,9 @@ targets:
       - framework: Vendor/TVVLCKit.xcframework
         embed: true
         codeSign: true
+      # Cité ici parce que l'app n'en utilise que des extensions (`avDisplayManager`) :
+      # l'édition de liens retire sinon le cadre, et l'app plante en le cherchant.
+      - sdk: AVKit.framework
     info:
       path: Sources/tvOS/Info.plist
       properties:

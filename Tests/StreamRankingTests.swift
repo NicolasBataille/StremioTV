@@ -36,6 +36,20 @@ final class StreamRankingTests: XCTestCase {
         XCTAssertEqual(info.sizeLabel, "54 Go")
     }
 
+    /// Sur un appareil qui décode le Dolby Vision, ces sources reprennent leur rang.
+    func testDolbyVisionOnlyKeepsItsRankWhenItCanBePlayed() throws {
+        let streams = [try stream("[RD+] T\n1080p", "B 1080p"), try stream("[RD+] T\n4k DV", "A 2160p DV")]
+        XCTAssertEqual(StreamRanking().rank(streams).first?.info.resolution, .fullHD)
+        XCTAssertEqual(StreamRanking(playsDolbyVision: true).rank(streams).first?.info.resolution, .uhd)
+    }
+
+    func testColorRangeIsReadFromTheName() {
+        XCTAssertEqual(StreamInfo.range(in: "Film.2024.2160p.DV.HDR10+.WEB"), .hdr)
+        XCTAssertEqual(StreamInfo.range(in: "Film 2160p HLG"), .hdr)
+        XCTAssertEqual(StreamInfo.range(in: "Film.2024.2160p.DoVi.P5"), .dolbyVisionOnly)
+        XCTAssertEqual(StreamInfo.range(in: "Film.1080p.DVDRip"), .standard)
+    }
+
     func testFrenchReleaseIsRecognised() throws {
         XCTAssertEqual(StreamInfo(try stream("X\n1080p", "Film.2024.VFF.1080p.WEB.x264")).languages, ["Français"])
         XCTAssertTrue(StreamInfo(try stream("X\n1080p", "Film.2024.MULTi.1080p.WEB.x264")).isMulti)

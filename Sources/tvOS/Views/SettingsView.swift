@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var quality = PlaybackPreferences().quality
     @State private var autoNext = PlaybackPreferences().autoPlayNext
     @State private var subtitleScale = PlaybackPreferences().subtitleScale
+    @State private var nativeHDR = PlaybackPreferences().usesNativeHDR
     @State private var isRefreshing = false
     @State private var removing: InstalledAddon?
     @State private var confirmsLogout = false
@@ -63,6 +64,11 @@ struct SettingsView: View {
             row("Qualité", value: quality.label, detail: quality.explanation) {
                 quality = next(after: quality, in: QualityPreference.allCases)
                 preferences.quality = quality
+            }
+            row("HDR et Dolby Vision", value: nativeHDR ? "Activé" : "Désactivé",
+                detail: "Lus par le lecteur d’Apple. Pour que la télé change de mode : Réglages de l’Apple TV, Vidéo et audio, Adapter le contenu.") {
+                nativeHDR.toggle()
+                preferences.usesNativeHDR = nativeHDR
             }
             row("Épisode suivant automatique", value: autoNext ? "Activé" : "Désactivé") {
                 autoNext.toggle()

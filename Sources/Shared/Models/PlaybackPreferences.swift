@@ -11,6 +11,7 @@ struct PlaybackPreferences {
     private let qualityKey = "playback.quality"
     private let autoNextKey = "playback.autoNext"
     private let familyKey = "playback.sourceFamily"
+    private let nativeHDRKey = "playback.nativeHDR"
 
     static let defaultSubtitleScale = 65
 
@@ -51,6 +52,12 @@ struct PlaybackPreferences {
     var autoPlayNext: Bool {
         get { defaults.object(forKey: autoNextKey) as? Bool ?? true }
         nonmutating set { defaults.set(newValue, forKey: autoNextKey) }
+    }
+
+    /// Lire les vidéos HDR et Dolby Vision avec le lecteur d'Apple (activé par défaut).
+    var usesNativeHDR: Bool {
+        get { defaults.object(forKey: nativeHDRKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: nativeHDRKey) }
     }
 
     /// Famille de source (`bingeGroup`) retenue pour un titre, afin de garder la

@@ -9,6 +9,7 @@ struct SettingsScreen: View {
     private let preferences = PlaybackPreferences()
     @State private var quality = PlaybackPreferences().quality
     @State private var autoNext = PlaybackPreferences().autoPlayNext
+    @State private var nativeHDR = PlaybackPreferences().usesNativeHDR
     @State private var subtitleScale = PlaybackPreferences().subtitleScale
     @State private var isRefreshing = false
     @State private var removing: InstalledAddon?
@@ -84,6 +85,9 @@ struct SettingsScreen: View {
                 ForEach(QualityPreference.allCases) { Text($0.label).tag($0) }
             }
             .onChange(of: quality) { _, value in preferences.quality = value }
+            Toggle("HDR et Dolby Vision", isOn: $nativeHDR)
+                .tint(.brand)
+                .onChange(of: nativeHDR) { _, value in preferences.usesNativeHDR = value }
             Toggle("Enchaîner les épisodes", isOn: $autoNext)
                 .tint(.brand)
                 .onChange(of: autoNext) { _, value in preferences.autoPlayNext = value }

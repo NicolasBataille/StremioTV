@@ -48,7 +48,8 @@ final class LocalPlayer {
             poster: item.poster, videoId: item.videoId, resumeOffsetMs: resumeMs ?? resumeOffset(item),
             subtitles: downloads.localSubtitle(for: item).map { [$0] } ?? [],
             episodeTitle: item.type == "series" ? item.videoTitle : nil,
-            background: meta?.background, logo: meta?.logo
+            background: meta?.background, logo: meta?.logo,
+            range: StreamInfo.range(in: item.streamTitle + " " + item.sourceURL.lastPathComponent)
         ), videos: meta?.videos ?? [])
         current = playback
         if item.type == "series", playback.videos.isEmpty { loadVideos(for: playback) }

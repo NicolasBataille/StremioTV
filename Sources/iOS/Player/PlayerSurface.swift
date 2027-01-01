@@ -1,7 +1,6 @@
 import SwiftUI
-import MobileVLCKit
 
-/// Pont SwiftUI vers le lecteur VLC tactile.
+/// Pont SwiftUI vers le lecteur tactile.
 struct PlayerSurface: UIViewControllerRepresentable {
     let info: PlayingInfo
     let request: PlaybackRequest
@@ -29,7 +28,7 @@ struct PlayerSurface: UIViewControllerRepresentable {
 /// - double toucher à gauche ou à droite : −10 s / +10 s, puis chaque toucher
 ///   suivant du même côté s'additionne ;
 /// - barre de temps : se tire de n'importe où, avec l'heure visée en grand.
-final class TouchPlayerViewController: VLCPlayerCoreController {
+final class TouchPlayerViewController: PlayerCoreController {
     private static let skipStep = 10
     private static let nextEpisodeWindow: UInt64 = 20_000
 

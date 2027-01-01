@@ -1,5 +1,12 @@
 import Foundation
 
+/// Couleurs annoncées par la source.
+enum VideoRange: Sendable, Equatable {
+    case standard, hdr
+    /// Dolby Vision sans mention d'une image HDR10 de repli.
+    case dolbyVisionOnly
+}
+
 /// Tout ce dont le lecteur a besoin pour lire un flux, reprendre à la bonne
 /// position, charger les sous-titres externes et enregistrer la progression.
 struct PlaybackRequest: Identifiable {
@@ -18,6 +25,7 @@ struct PlaybackRequest: Identifiable {
     var background: String? = nil
     var logo: String? = nil
     var expectedMs: UInt64? = nil       // durée annoncée du titre, si connue
+    var range: VideoRange = .standard
 
     /// Quand une source n'est pas prête (abonnement debrid expiré, limite
     /// atteinte, fichier en préparation), l'add-on sert à sa place une vraie

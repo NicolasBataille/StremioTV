@@ -245,7 +245,8 @@ final class PlaybackSession: Identifiable {
 
         let ranking = StreamRanking(
             quality: preferences.quality, audioLanguage: preferences.audioLanguage,
-            bingeGroup: preferences.sourceFamily(for: meta.id)
+            bingeGroup: preferences.sourceFamily(for: meta.id),
+            playsDolbyVision: preferences.usesNativeHDR && NativeEngine.decodesDolbyVision
         )
         var sawTorrent = false
         var deadline: Task<Void, Never>?
@@ -296,7 +297,7 @@ final class PlaybackSession: Identifiable {
             url: url, metaId: meta.id, type: type, name: title, poster: meta.poster,
             videoId: videoId, resumeOffsetMs: offset, subtitles: subtitles,
             providerBase: ranked.stream.sourceBase, episodeTitle: episodeLine,
-            background: meta.background, logo: meta.logo, expectedMs: expectedMs
+            background: meta.background, logo: meta.logo, expectedMs: expectedMs, range: ranked.info.range
         )
         phase = .playing
     }

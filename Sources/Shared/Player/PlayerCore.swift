@@ -1,40 +1,22 @@
 import UIKit
-import SwiftUI
-#if os(tvOS)
-import TVVLCKit
-#else
-import MobileVLCKit
-#endif
 
-/// Cœur de lecture VLC **partagé** (tvOS + iOS).
+/// Cœur de lecture partagé (Apple TV, iPhone, iPad) : tout ce qui ne dépend ni de
+/// l'appareil ni du moteur. Choix du moteur et repli de l'un sur l'autre, reprise
+/// à la bonne position, langues préférées, progression, fin et pannes.
 ///
-/// Encapsule tout ce qui est indépendant de la plateforme : le player libVLC,
-/// la reprise à la position sauvegardée, les pistes audio (doublage) et
-/// sous-titres (embarqués + externes), l'application des préférences persistées
-/// et la remontée throttlée de progression.
-///
-/// Les sous-classes fournissent uniquement l'**habillage des contrôles** :
-/// - tvOS : télécommande (`pressesBegan`) + overlay statique ;
-/// - iOS : gestes tactiles + barre de lecture (scrubber, boutons).
-///
-/// L'import VLCKit est conditionnel : `TVVLCKit` sur tvOS, `MobileVLCKit` sur
-/// iOS. Les deux exposent une API `VLCMediaPlayer` identique.
-class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
+/// Les sous-classes n'apportent que les commandes : télécommande d'un côté,
+/// gestes de l'autre.
+class PlayerCoreController: UIViewController {
     private(set) var currentRequest: PlaybackRequest
     let events: PlayerEvents
     private let prefs = PlaybackPreferences()
 
-    // Options libVLC d'init :
-    // - taille des sous-titres depuis les réglages (défaut ~65 %) ;
-    // - `--no-mouse-events` : sinon la vout iOS installe son propre
-    //   UITapGestureRecognizer sur la superview du drawable (notre vue racine)
-    //   dès la première image rendue, qui gagne l'arbitrage des gestes et
-    //   avale tous les taps — impossible de réafficher les contrôles.
-    let player = VLCMediaPlayer(options: [
-        "--sub-text-scale=\(PlaybackPreferences().subtitleScale)",
-        "--no-mouse-events",
-    ])
-    let videoView = UIView()
+    /// Moteur qui lit presque tout, et moteur réservé à certaines vidéos.
+    var makeUniversal: () -> PlayerEngine = { VLCEngine() }
+    var makeNative: (PlaybackRequest) -> PlayerEngine? = { NativeEngine.suits($0) ? NativeEngine() : nil }
+    private lazy var engine: PlayerEngine = makeUniversal()
+    private var isNative = false
+
     let spinner = UIActivityIndicatorView(style: .large)
     let trackController = TrackController()
 
@@ -59,9 +41,6 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
 
     /// Sous-titres des add-ons. Ils peuvent arriver après le début de la lecture.
     private var externalSubtitles: [SubtitleItem] = []
-    /// Piste VLC créée pour chaque sous-titre externe déjà chargé.
-    private var externalTracks: [String: Int32] = [:]
-    private var loadingExternal: (id: String, known: Set<Int32>)?
 
     init(request: PlaybackRequest, events: PlayerEvents) {
         self.currentRequest = request
@@ -99,18 +78,12 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         reportProgress()
         isShutDown = true
         seekWork?.cancel()
-        player.delegate = nil
-        player.stop()
+        engine.stop()
     }
 
     private var isShutDown = false
 
     private func setupVideo() {
-        videoView.frame = view.bounds
-        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        videoView.backgroundColor = .black
-        view.addSubview(videoView)
-
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.color = .white
         spinner.hidesWhenStopped = true
@@ -120,9 +93,19 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
         spinner.startAnimating()
+        install(engine)
+    }
 
-        player.drawable = videoView
-        player.delegate = self
+    private func install(_ next: PlayerEngine) {
+        if engine !== next {
+            engine.stop()
+            engine.view.removeFromSuperview()
+            engine = next
+        }
+        next.view.frame = view.bounds
+        next.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(next.view, at: 0)
+        next.onEvent = { [weak self] in self?.handle($0) }
     }
 
     // MARK: - Hooks à surcharger par la plateforme
@@ -149,6 +132,16 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
 
     /// Charge et lit une requête (épisode courant ou suivant).
     func loadAndPlay(_ request: PlaybackRequest) {
+        if let native = makeNative(request) {
+            load(request, with: native, isNative: true)
+        } else {
+            load(request, with: isNative ? makeUniversal() : engine, isNative: false)
+        }
+    }
+
+    private func load(_ request: PlaybackRequest, with next: PlayerEngine, isNative: Bool) {
+        install(next)
+        self.isNative = isNative
         currentRequest = request
         didResume = false
         hasRenderedFirstFrame = false
@@ -161,24 +154,19 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         isSeekSettling = false
         seekWork?.cancel()
         externalSubtitles = request.subtitles
-        externalTracks = [:]
-        loadingExternal = nil
         onLoadNewRequest(request)
-        let media = VLCMedia(url: request.url)
-        media.addOption(":network-caching=1500")
-        player.media = media
-        player.play()
         spinner.startAnimating()
+        engine.load(request)
     }
 
     func togglePlayPause() {
-        if player.isPlaying {
-            player.pause()
+        if engine.isPlaying {
+            engine.pause()
             reportProgress()
         } else {
-            player.play()
+            engine.play()
         }
-        onPlaybackStateChanged(isPlaying: player.isPlaying)
+        onPlaybackStateChanged(isPlaying: engine.isPlaying)
     }
 
     /// Saute de `seconds` (négatif = recule). Les appuis rapprochés s'additionnent.
@@ -203,10 +191,10 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         onTimeUpdate(currentMs: target, durationMs: durationMs, position: ratio(of: target))
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isShutDown else { return }
-            self.player.time = VLCTime(int: Int32(clamping: target))
-            // La position annoncée par VLC met un instant à suivre, et ne bouge
+            self.engine.seek(toMs: target)
+            // La position annoncée met un instant à suivre, et ne bouge
             // pas du tout en pause : la cible reste la référence jusqu'à la
-            // première annonce qui suit (voir `mediaPlayerTimeChanged`).
+            // première annonce qui suit (voir `timeChanged`).
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 if self?.pendingSeekMs == target { self?.isSeekSettling = false }
             }
@@ -224,99 +212,58 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         durationMs > 0 ? Float(Double(ms) / Double(durationMs)) : 0
     }
 
-    var isPlaying: Bool { player.isPlaying }
+    var isPlaying: Bool { engine.isPlaying }
 
     // MARK: - Menu pistes (audio / sous-titres)
 
-    /// Construit la liste des pistes (audio + sous-titres intégrés + externes)
-    /// et câble les actions VLC, avant d'ouvrir le panneau.
+    /// Liste les pistes et branche les actions, avant d'ouvrir le panneau.
     func buildTracks() {
-        let trackLanguage = trackLanguages()
-
-        let audioNames = (player.audioTrackNames as? [String]) ?? []
-        let audioIndexes = (player.audioTrackIndexes as? [NSNumber]) ?? []
-        trackController.audioOptions = zip(audioNames, audioIndexes).enumerated().map { offset, pair in
-            let id = pair.1.int32Value
-            let label = trackLanguage[id].map(LanguageNames.display) ?? trackLabel(pair.0, index: offset)
-            return AudioOption(id: id, label: label)
+        trackController.audioOptions = engine.audioTracks.enumerated().map { offset, track in
+            AudioOption(id: track.id, label: track.language ?? trackLabel(track.name ?? "", index: offset))
         }
-        trackController.currentAudioId = player.currentAudioTrackIndex
+        trackController.currentAudioId = engine.currentAudioId
 
-        settleExternalTrack()
-        let externalIndexes = Set(externalTracks.values)
-        var subtitles: [SubtitleOption] = [SubtitleOption(id: "off", language: TrackController.off, source: "", kind: .off)]
-        let subNames = (player.videoSubTitlesNames as? [String]) ?? []
-        let subIndexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
-        for (offset, pair) in zip(subNames, subIndexes).enumerated()
-        where pair.1.int32Value >= 0 && !externalIndexes.contains(pair.1.int32Value) {
-            let id = pair.1.int32Value
-            let language = trackLanguage[id].map(LanguageNames.display)
+        var subtitles = [SubtitleOption(id: Self.id(of: .off), language: TrackController.off, source: "", kind: .off)]
+        for (offset, track) in engine.subtitleTracks.enumerated() {
             subtitles.append(SubtitleOption(
-                id: "emb\(id)",
-                language: language ?? "Intégrés",
-                source: language == nil ? "Piste \(offset + 1)" : "Intégré",
-                kind: .embedded(id)
+                id: Self.id(of: .embedded(track.id)),
+                language: track.language ?? "Intégrés",
+                source: track.language == nil ? "Piste \(offset + 1)" : "Intégré",
+                kind: .embedded(track.id)
             ))
         }
         for subtitle in externalSubtitles {
             guard let url = URL(string: subtitle.url) else { continue }
             subtitles.append(SubtitleOption(
-                id: Self.externalId(url),
+                id: Self.id(of: .external(url)),
                 language: subtitle.displayLanguage,
                 source: "OpenSubtitles",
                 kind: .external(url)
             ))
         }
         trackController.subtitleOptions = subtitles
-        let current = player.currentVideoSubTitleIndex
-        trackController.currentSubtitleId = current == -1
-            ? "off" : externalTracks.first { $0.value == current }?.key ?? "emb\(current)"
-        trackController.subtitleDelayMs = Int(player.currentVideoSubTitleDelay / 1000)
+        trackController.currentSubtitleId = Self.id(of: engine.currentSubtitle)
+        trackController.subtitleDelayMs = engine.subtitleDelayMs
 
-        trackController.selectAudio = { [weak self] index in
+        trackController.selectAudio = { [weak self] id in
             guard let self else { return }
-            self.player.currentAudioTrackIndex = index
-            self.prefs.audioLanguage = self.trackController.audioOptions.first { $0.id == index }?.label
+            self.engine.selectAudio(id)
+            self.prefs.audioLanguage = self.trackController.audioOptions.first { $0.id == id }?.label
         }
         trackController.selectSubtitle = { [weak self] option in
             guard let self else { return }
-            switch option.kind {
-            case .off: self.player.currentVideoSubTitleIndex = -1
-            case .embedded(let index): self.player.currentVideoSubTitleIndex = index
-            case .external(let url): self.selectExternalSubtitle(url)
-            }
+            self.engine.selectSubtitle(option.kind)
             self.prefs.subtitleLanguage = option.language
         }
-        trackController.setDelay = { [weak self] milliseconds in
-            self?.player.currentVideoSubTitleDelay = milliseconds * 1000
-        }
+        trackController.setDelay = { [weak self] in self?.engine.subtitleDelayMs = $0 }
     }
 
-    private static func externalId(_ url: URL) -> String { "ext\(url.absoluteString)" }
-
-    /// Affiche un sous-titre externe ; s'il a déjà été chargé, réutilise sa piste.
-    private func selectExternalSubtitle(_ url: URL) {
-        settleExternalTrack()
-        let id = Self.externalId(url)
-        if let track = externalTracks[id] {
-            player.currentVideoSubTitleIndex = track
-            return
+    private static func id(of kind: SubtitleOption.Kind) -> String {
+        switch kind {
+        case .off: return "off"
+        case .embedded(let track): return "emb\(track)"
+        case .external(let url): return "ext\(url.absoluteString)"
         }
-        loadingExternal = (id, subtitleIndexes)
-        player.addPlaybackSlave(url, type: .subtitle, enforce: true)
-    }
-
-    /// Associe la piste apparue depuis le dernier ajout au sous-titre demandé.
-    private func settleExternalTrack() {
-        guard let loadingExternal else { return }
-        if let added = subtitleIndexes.subtracting(loadingExternal.known).max() {
-            externalTracks[loadingExternal.id] = added
-            self.loadingExternal = nil
-        }
-    }
-
-    private var subtitleIndexes: Set<Int32> {
-        Set(((player.videoSubTitlesIndexes as? [NSNumber]) ?? []).map(\.int32Value).filter { $0 >= 0 })
     }
 
     /// Les sous-titres des add-ons sont arrivés (éventuellement en cours de lecture).
@@ -326,44 +273,24 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         if didApplyPrefs { applyPreferredSubtitle() }
     }
 
-    /// Langue réelle de chaque piste (id → langue) via les métadonnées du média.
-    private func trackLanguages() -> [Int32: String] {
-        var map: [Int32: String] = [:]
-        for info in (player.media?.tracksInformation as? [[String: Any]]) ?? [] {
-            guard let id = (info[VLCMediaTracksInformationId] as? NSNumber)?.int32Value,
-                  let lang = info[VLCMediaTracksInformationLanguage] as? String,
-                  !lang.isEmpty else { continue }
-            map[id] = lang
-        }
-        return map
-    }
-
-    /// Réapplique la langue audio / sous-titres préférée (persistée) une fois la
-    /// lecture démarrée.
+    /// Remet les langues choisies la dernière fois, une fois la lecture démarrée.
     private func applyPreferredTracks() {
-        let langs = trackLanguages()
-        if let preferred = prefs.audioLanguage {
-            let indexes = (player.audioTrackIndexes as? [NSNumber]) ?? []
-            if let match = indexes.first(where: { langs[$0.int32Value].map(LanguageNames.display) == preferred }) {
-                player.currentAudioTrackIndex = match.int32Value
-            }
+        if let preferred = prefs.audioLanguage,
+           let match = engine.audioTracks.first(where: { $0.language == preferred }), match.id != engine.currentAudioId {
+            engine.selectAudio(match.id)
         }
         applyPreferredSubtitle()
     }
 
     private func applyPreferredSubtitle() {
-        let langs = trackLanguages()
         guard let preferred = prefs.subtitleLanguage else { return }
         if preferred == TrackController.off {
-            player.currentVideoSubTitleIndex = -1
-            return
-        }
-        let indexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
-        if let match = indexes.first(where: { $0.int32Value >= 0 && langs[$0.int32Value].map(LanguageNames.display) == preferred }) {
-            player.currentVideoSubTitleIndex = match.int32Value
+            engine.selectSubtitle(.off)
+        } else if let match = engine.subtitleTracks.first(where: { $0.language == preferred }) {
+            engine.selectSubtitle(.embedded(match.id))
         } else if let external = externalSubtitles.first(where: { $0.displayLanguage == preferred }),
                   let url = URL(string: external.url) {
-            selectExternalSubtitle(url)
+            engine.selectSubtitle(.external(url))
         }
     }
 
@@ -378,11 +305,11 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
 
     // MARK: - Progression
 
-    private var currentMs: UInt64 { UInt64(max(0, player.time.intValue)) }
+    private var currentMs: UInt64 { engine.currentMs }
     /// Position à afficher et à enregistrer : la cible d'un saut en cours, sinon
     /// celle de la vidéo.
     var positionMs: UInt64 { pendingSeekMs ?? currentMs }
-    var durationMs: UInt64 { UInt64(max(0, player.media?.length.intValue ?? 0)) }
+    var durationMs: UInt64 { engine.durationMs }
 
     func reportProgress() {
         let time = positionMs
@@ -398,18 +325,18 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 
-    // MARK: - VLCMediaPlayerDelegate
+    // MARK: - Évènements du moteur
 
-    func mediaPlayerStateChanged(_ aNotification: Notification) {
-        guard !isRejected else { return }
-        switch player.state {
-        case .buffering, .opening:
+    private func handle(_ event: PlayerEngineEvent) {
+        guard !isRejected, !isShutDown else { return }
+        switch event {
+        case .buffering:
             if !hasRenderedFirstFrame { spinner.startAnimating() }
             onBufferingChanged(isBuffering: true)
         case .playing:
             if !didResume, currentRequest.resumeOffsetMs > 0 {
                 didResume = true
-                move(toMs: currentRequest.resumeOffsetMs)
+                if !engine.startsAtResumePoint { move(toMs: currentRequest.resumeOffsetMs) }
             }
             if !didApplyPrefs {
                 didApplyPrefs = true
@@ -418,8 +345,18 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             onPlaybackStateChanged(isPlaying: true)
         case .paused:
             onPlaybackStateChanged(isPlaying: false)
-        case .error:
-            spinner.stopAnimating(); events.onFailed()
+        case .time:
+            timeChanged()
+        case .failed(let canTryOther):
+            // Avant la première image seulement : ensuite, la séance reprend la
+            // même source là où elle s'est arrêtée.
+            if canTryOther, !hasRenderedFirstFrame, isNative {
+                let arrived = externalSubtitles
+                load(currentRequest, with: makeUniversal(), isNative: false)
+                externalSubtitles = arrived
+            } else {
+                spinner.stopAnimating(); events.onFailed()
+            }
         case .ended:
             spinner.stopAnimating()
             if rejectsPlaceholder() {
@@ -436,13 +373,10 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             }
         case .stopped:
             spinner.stopAnimating()
-        default:
-            break
         }
     }
 
-    func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        guard !isRejected else { return }
+    private func timeChanged() {
         // Deux secondes de recul : certains flux annoncent d'abord une durée trop courte.
         if currentMs > 2_000, rejectsPlaceholder() { return }
         if currentMs > 0, !hasRenderedFirstFrame {

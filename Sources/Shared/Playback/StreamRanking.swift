@@ -56,8 +56,8 @@ struct StreamInfo: Sendable, Equatable {
     /// `true` = prêt côté debrid, `false` = à télécharger d'abord, `nil` = non précisé.
     var isCached: Bool?
     var isCamera = false             // filmé en salle
-    /// Dolby Vision sans couche HDR10 : le lecteur VLC 3 en fausse les couleurs.
-    var isDolbyVisionOnly = false
+    var range: VideoRange = .standard
+    var isDolbyVisionOnly: Bool { range == .dolbyVisionOnly }
 
     var sizeLabel: String? {
         sizeBytes.map { bytes in
@@ -73,7 +73,7 @@ struct StreamInfo: Sendable, Equatable {
         let filename = stream.behaviorHints?.filename.map { ($0 as NSString).deletingPathExtension }
         let body = [stream.name, stream.title, stream.description, filename]
             .compactMap { $0 }.joined(separator: "\n")
-        let words = Set(body.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "+") }.map(String.init))
+        let words = Self.words(body)
         func has(_ candidates: String...) -> Bool { candidates.contains { words.contains($0) } }
 
         if has("2160p", "4k", "uhd") { resolution = .uhd }
@@ -81,11 +81,9 @@ struct StreamInfo: Sendable, Equatable {
         else if has("720p") { resolution = .hd }
         else if has("480p", "576p", "360p", "dvdrip", "dvd", "xvid") { resolution = .sd }
 
-        let dolbyVision = has("dv", "dovi", "dolbyvision") || body.localizedCaseInsensitiveContains("dolby vision")
-        let hdr = has("hdr", "hdr10", "hdr10+", "hdr10p")
-        if dolbyVision { tags.append("Dolby Vision") }
-        if hdr { tags.append("HDR") }
-        isDolbyVisionOnly = dolbyVision && !hdr
+        range = Self.range(in: body)
+        if Self.hasDolbyVision(body) { tags.append("Dolby Vision") }
+        if range == .hdr { tags.append("HDR") }
         if has("remux", "bdremux") { tags.append("REMUX") }
         else if has("bluray", "bdrip", "brrip") || body.localizedCaseInsensitiveContains("blu-ray") { tags.append("Blu-ray") }
         else if has("web", "webrip", "webdl") { tags.append("Web") }
@@ -111,6 +109,19 @@ struct StreamInfo: Sendable, Equatable {
         release = stream.behaviorHints?.filename
             ?? (stream.title ?? stream.description)?.split(whereSeparator: \.isNewline).first.map(String.init)
             ?? stream.headline.replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private static func words(_ text: String) -> Set<String> {
+        Set(text.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "+") }.map(String.init))
+    }
+
+    private static func hasDolbyVision(_ text: String) -> Bool {
+        !words(text).isDisjoint(with: ["dv", "dovi", "dolbyvision"]) || text.localizedCaseInsensitiveContains("dolby vision")
+    }
+
+    static func range(in text: String) -> VideoRange {
+        if !words(text).isDisjoint(with: ["hdr", "hdr10", "hdr10+", "hdr10p", "hlg"]) { return .hdr }
+        return hasDolbyVision(text) ? .dolbyVisionOnly : .standard
     }
 
     private static let flags: [(String, String)] = [
@@ -153,6 +164,9 @@ struct StreamRanking {
     /// Famille de la dernière source lue pour ce titre : garde la même version
     /// d'un épisode à l'autre.
     var bingeGroup: String?
+    /// Faux : les vidéos en Dolby Vision seul passent après les autres, leurs
+    /// couleurs seraient fausses.
+    var playsDolbyVision = false
 
     private static let heavyFile: Int64 = 30 * 1_073_741_824
 
@@ -177,7 +191,7 @@ struct StreamRanking {
             ready,
             sameFamily ? 0 : 1,
             speaksPreferredLanguage(info) ? 0 : 1,
-            info.isDolbyVisionOnly ? 1 : 0,
+            info.isDolbyVisionOnly && !playsDolbyVision ? 1 : 0,
             overCeiling ? 1 : 0,
             heavy ? 1 : 0,
             // Au-dessus du plafond, la moins haute d'abord.

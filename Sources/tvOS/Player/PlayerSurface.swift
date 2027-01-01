@@ -1,7 +1,6 @@
 import SwiftUI
-import TVVLCKit
 
-/// Pont SwiftUI vers le lecteur VLC piloté à la télécommande.
+/// Pont SwiftUI vers le lecteur piloté à la télécommande.
 struct PlayerSurface: UIViewControllerRepresentable {
     let session: PlaybackSession
     let request: PlaybackRequest
@@ -30,7 +29,7 @@ struct PlayerSurface: UIViewControllerRepresentable {
 /// - glissement horizontal, en pause ou barre affichée : déplacement précis ;
 /// - ▲ ▼ : options (sous-titres, audio, épisodes, source) ;
 /// - Retour : ferme ce qui est ouvert, puis quitte le lecteur.
-final class TVPlayerViewController: VLCPlayerCoreController {
+final class TVPlayerViewController: PlayerCoreController {
     private static let skipStep = 10
     private static let nextEpisodeWindow: UInt64 = 20_000
 
