@@ -31,6 +31,8 @@ final class HomeViewModel {
 
     private(set) var sections: [CatalogSection] = []
     private(set) var upcoming: [UpcomingEpisode] = []
+    /// Tous les épisodes des séries arrêtées au générique ; vide si introuvables.
+    private var episodes: [String: [MetaVideo]] = [:]
     private(set) var isLoading = false
     private(set) var errorMessage: String?
 
@@ -129,6 +131,39 @@ final class HomeViewModel {
             return UpcomingEpisode(meta: MetaPreview(from: detail), video: next, date: date)
         }
         .sorted { $0.date < $1.date }
+    }
+
+    /// Séries arrêtées au générique dont on ne connaît pas encore la suite.
+    func awaitingNextEpisode(_ items: [LibraryItem]) -> [String] {
+        items.filter { $0.type == "series" && $0.id.hasPrefix("tt") && $0.progress >= SeriesGuide.creditsThreshold }
+            .map(\.id).filter { episodes[$0] == nil }
+    }
+
+    func loadNextEpisodes(_ ids: [String]) async {
+        await withTaskGroup(of: (String, [MetaVideo]).self) { group in
+            for id in ids {
+                group.addTask { [client] in
+                    (id, (try? await client.meta(base: AddonRepository.cinemeta.base, type: "series", id: id))?.videos ?? [])
+                }
+            }
+            for await (id, videos) in group where !Task.isCancelled { episodes[id] = videos }
+        }
+    }
+
+    /// « Reprendre » tel qu'on l'attend : un épisode arrêté au générique laisse la
+    /// place au suivant, et ce qui est terminé disparaît. Stremio le fait à la
+    /// fermeture du lecteur, mais pas toutes les apps. Rien n'est écrit ici.
+    func resumable(_ items: [LibraryItem]) -> [LibraryItem] {
+        items.compactMap { item in
+            guard item.progress >= SeriesGuide.creditsThreshold else { return item }
+            guard item.type == "series" else { return nil }
+            guard let videos = episodes[item.id], let current = item.state.videoId,
+                  videos.contains(where: { $0.id == current }) else { return item }
+            guard let next = SeriesGuide(videos: videos, state: nil).nextReleased(after: current) else { return nil }
+            var advanced = item
+            advanced.finish(next: next)
+            return advanced
+        }
     }
 
     private func resolveManifest(_ addon: InstalledAddon) async -> Manifest? {

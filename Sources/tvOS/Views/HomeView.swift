@@ -32,6 +32,7 @@ struct HomeView: View {
         .ignoresSafeArea()
         .task(id: repo.addons.map(\.id)) { await model.load(addons: repo.addons) }
         .task(id: followedSeries.map(\.id)) { await model.loadUpcoming(series: followedSeries) }
+        .task(id: awaitingNextEpisode) { await model.loadNextEpisodes(awaitingNextEpisode) }
         .onChange(of: focus) { _, key in
             if let key, let item = item(for: key) { spotlight.show(item, addons: repo.addons) }
         }
@@ -66,9 +67,9 @@ struct HomeView: View {
         ScrollViewReader { proxy in
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 10) {
-                if !library.continueWatching.isEmpty {
+                if !resumeItems.isEmpty {
                     Shelf(title: "Reprendre") {
-                        ForEach(library.continueWatching) { item in resumeTile(item) }
+                        ForEach(resumeItems) { item in resumeTile(item) }
                     }
                     .id("resume")
                 } else if isAwaitingLibrary {
@@ -150,7 +151,18 @@ struct HomeView: View {
 
     // MARK: - Données
 
-    private var isAwaitingLibrary: Bool { session.status == .loggedIn && !library.hasLoaded }
+    private var isAwaitingLibrary: Bool {
+        session.status == .loggedIn && (!library.hasLoaded || isAwaitingEpisodes)
+    }
+
+    /// Un épisode arrêté au générique : il faut connaître le suivant avant de
+    /// poser la télécommande, sinon la rangée changerait sous elle.
+    private var isAwaitingEpisodes: Bool { !hasLanded && !awaitingNextEpisode.isEmpty }
+    private var awaitingNextEpisode: [String] { model.awaitingNextEpisode(library.continueWatching) }
+
+    private var resumeItems: [LibraryItem] {
+        isAwaitingLibrary ? [] : model.resumable(library.continueWatching)
+    }
 
     private var followedSeries: [LibraryItem] {
         var seen = Set<String>()
@@ -158,7 +170,7 @@ struct HomeView: View {
     }
 
     private var firstItem: SpotlightItem? {
-        if let first = library.continueWatching.first {
+        if let first = resumeItems.first {
             return SpotlightItem(key: "resume|\(first.id)", meta: first.asPreview(), resume: first)
         }
         // Ni la bibliothèque ni la première rangée ne doivent encore arriver :
@@ -175,7 +187,7 @@ struct HomeView: View {
 
     private func item(for key: String) -> SpotlightItem? {
         if key.hasPrefix("resume|") {
-            return library.continueWatching.first { "resume|\($0.id)" == key }
+            return resumeItems.first { "resume|\($0.id)" == key }
                 .map { SpotlightItem(key: key, meta: $0.asPreview(), resume: $0) }
         }
         if key.hasPrefix("upcoming|") {

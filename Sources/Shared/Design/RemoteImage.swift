@@ -37,7 +37,7 @@ final class ImagePipeline: @unchecked Sendable {
                 guard let (data, response) = try? await session.data(from: url),
                       (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
                       let decoded = Self.decode(data, maxPixels: maxPixels) else { return nil }
-                let image = isLogo ? LogoTreatment.apply(to: decoded) : decoded
+                guard let image = isLogo ? LogoTreatment.apply(to: decoded) : decoded else { return nil }
                 let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
                 memory.setObject(image, forKey: key as NSString, cost: cost)
                 return image
@@ -64,9 +64,12 @@ final class ImagePipeline: @unchecked Sendable {
 
 /// Prépare un logo pour un fond sombre : ses marges vides sont coupées (il
 /// s'aligne alors sur le texte) et, s'il est dessiné en noir, il passe en blanc.
+/// `nil` pour un logo sans transparence : un pavé uni sur l'affiche, auquel on
+/// préfère le titre écrit.
 enum LogoTreatment {
-    static func apply(to image: UIImage) -> UIImage {
+    static func apply(to image: UIImage) -> UIImage? {
         guard let source = image.cgImage, let scan = scan(source) else { return image }
+        guard scan.coverage < 0.93 else { return nil }
         let scale = CGFloat(source.width) / CGFloat(scan.width)
         let box = CGRect(x: CGFloat(scan.minX) * scale, y: CGFloat(scan.minY) * scale,
                          width: CGFloat(scan.maxX - scan.minX + 1) * scale,
@@ -76,7 +79,7 @@ enum LogoTreatment {
             .withRenderingMode(scan.luminance < 0.24 ? .alwaysTemplate : .alwaysOriginal)
     }
 
-    private struct Scan { let width, minX, maxX, minY, maxY: Int; let luminance: Double }
+    private struct Scan { let width, minX, maxX, minY, maxY: Int; let luminance, coverage: Double }
 
     private static func scan(_ image: CGImage) -> Scan? {
         let width = min(160, image.width)
@@ -91,7 +94,7 @@ enum LogoTreatment {
         }
         guard drawn else { return nil }
         var minX = width, maxX = -1, minY = height, maxY = -1
-        var light = 0.0, weight = 0.0
+        var light = 0.0, weight = 0.0, opaque = 0
         for y in 0..<height {
             for x in 0..<width {
                 let i = (y * width + x) * 4
@@ -101,10 +104,13 @@ enum LogoTreatment {
                 // Valeurs déjà multipliées par l'opacité : la somme est donc pondérée.
                 light += (0.2126 * Double(pixels[i]) + 0.7152 * Double(pixels[i + 1]) + 0.0722 * Double(pixels[i + 2])) / 255
                 weight += alpha
+                if alpha > 0.9 { opaque += 1 }
             }
         }
         guard maxX >= minX, weight > 0 else { return nil }
-        return Scan(width: width, minX: minX, maxX: maxX, minY: minY, maxY: maxY, luminance: light / weight)
+        let area = (maxX - minX + 1) * (maxY - minY + 1)
+        return Scan(width: width, minX: minX, maxX: maxX, minY: minY, maxY: maxY,
+                    luminance: light / weight, coverage: Double(opaque) / Double(area))
     }
 }
 
