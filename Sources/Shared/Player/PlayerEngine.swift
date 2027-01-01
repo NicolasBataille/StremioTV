@@ -33,7 +33,7 @@ enum PlayerEngineEvent {
     case buffering, playing, paused, time, ended, stopped
     /// `canTryOther` : l'autre moteur a une chance d'y arriver.
     case failed(canTryOther: Bool)
-    /// Piste son choisie que seul l'autre moteur décode : il reprend au même endroit.
+    /// Piste son voulue que seul l'autre moteur décode : il reprend au même endroit.
     case needsOther(audioId: Int32)
 }
 

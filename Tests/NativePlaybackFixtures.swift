@@ -13,7 +13,7 @@ struct TestMovie {
     /// `gap` : octets vides après chaque groupe d'images, pour que le film s'étale
     /// comme un vrai.
     init(dolbyVision: (profile: UInt8, compatibility: UInt8)? = nil, hasDolbyLayer: Bool = false, hasDolbySettings: Bool = false,
-         transfer: UInt64 = 16, lacing: Lacing = .none, stripsHeader: Bool = false, audioCodec: String = "A_AC3", englishCodec: String? = nil, hasCues: Bool = true, gap: Int = 0) {
+         transfer: UInt64 = 16, lacing: Lacing = .none, stripsHeader: Bool = false, audioCodec: String = "A_AC3", englishCodec: String? = nil, englishName: String? = nil, hasCues: Bool = true, gap: Int = 0) {
         func nal(_ type: UInt8, _ body: [UInt8]) -> Data { Data([0, 0, 0, UInt8(body.count + 2), type << 1, 1] + body) }
         func sound(_ track: UInt8, _ index: Int) -> Data {
             var frame = Data(hex: "0b77d6d80040ebf8") + Data(count: 120)       // 32 kbit/s : 128 octets
@@ -93,7 +93,8 @@ struct TestMovie {
         }
         func other(_ number: UInt64, _ kind: UInt64, _ codec: String, _ language: String) -> Data {
             Self.element(0xAE, Self.element(0xD7, uint: number) + Self.element(0x83, uint: kind) + Self.element(0x86, Data(codec.utf8))
-                + Self.element(0x22B59C, Data(language.utf8)) + Self.element(0x88, uint: number == 2 ? 1 : 0))
+                + Self.element(0x22B59C, Data(language.utf8)) + Self.element(0x88, uint: number == 2 ? 1 : 0)
+                + (number == 3 ? englishName.map { Self.element(0x536E, Data($0.utf8)) } ?? Data() : Data()))
         }
         let tracks = Self.element(0x1654AE6B, Self.element(0xAE, video) + other(2, 2, audioCodec, "fre") + other(3, 2, englishCodec ?? audioCodec, "eng")
             + other(4, 17, "S_TEXT/UTF8", "fre"))

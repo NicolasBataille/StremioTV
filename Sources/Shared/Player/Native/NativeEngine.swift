@@ -49,6 +49,8 @@ final class NativeEngine: NSObject, PlayerEngine {
     /// MKV : flux, serveur, et début du flux dans le fichier.
     private var stream: MatroskaStream?
     private var server: StreamServer?
+    /// Distingue le serveur en cours de ceux qu'il a remplacés.
+    private var serverNumber = 0
     private var timeline = SubtitleTimeline()
     private var audioId: Int32 = -1
     /// MP4 : pistes gérées par le lecteur lui-même.
@@ -150,8 +152,11 @@ final class NativeEngine: NSObject, PlayerEngine {
         let usual = MatroskaStream.AudioChoice.first(of: stream.audioChoices, preferring: preferences.audioLanguage)
         // La bonne langue dans un format que VLC seul décode passe avant le HDR,
         // mais pas avant des couleurs justes.
-        guard usual != nil || stream.audioChoices.isEmpty || isDolbyVisionOnly else { throw MatroskaStream.Failure.unsupportedAudio }
-        let chosen = usual ?? stream.audioChoices.first(where: \.isReadable)
+        if let usual, !usual.isReadable, !isDolbyVisionOnly {
+            onEvent(.needsOther(audioId: Int32(clamping: usual.number)))
+            throw CancellationError()
+        }
+        let chosen = usual.flatMap { $0.isReadable ? $0 : nil } ?? stream.audioChoices.first(where: \.isReadable)
         if let chosen { await stream.select(audio: chosen.number) }
         audioId = chosen.map { Int32(clamping: $0.number) } ?? -1
         // Sans choix de la personne : les passages en langue étrangère seulement.
@@ -165,7 +170,11 @@ final class NativeEngine: NSObject, PlayerEngine {
 
     private func serve(_ stream: MatroskaStream, at positionMs: UInt64) async throws {
         server?.stop()
-        let server = try StreamServer(stream: stream) { [weak self] _ in Task { @MainActor in self?.sourceFailed() } }
+        serverNumber += 1
+        let number = serverNumber
+        let server = try StreamServer(stream: stream) { [weak self] _ in
+            Task { @MainActor in if let self, self.serverNumber == number { self.sourceFailed() } }
+        }
         self.server = server
         let url = try await server.start()
         try Task.checkCancellation()
@@ -316,7 +325,7 @@ final class NativeEngine: NSObject, PlayerEngine {
         }
         on(UIApplication.didEnterBackgroundNotification) { engine, _ in
             // Pas encore à l'écran : tout sera rouvert au retour (`wakeUp`).
-            guard engine.hasStarted else { engine.work?.cancel(); engine.player.pause(); return }
+            guard engine.hasStarted else { return engine.suspendOpening() }
             engine.pause()
             engine.statusChanged()
         }
@@ -350,6 +359,17 @@ final class NativeEngine: NSObject, PlayerEngine {
         subtitleView.videoRect = surface.playerLayer.videoRect
         showSubtitles()
         if player.timeControlStatus != .waitingToPlayAtSpecifiedRate, seekTarget == nil { onEvent(.time) }
+    }
+
+    /// Plus rien de ce qui était en route ne doit compter, ni comme un échec.
+    private func suspendOpening() {
+        work?.cancel()
+        serverNumber += 1
+        server?.stop()
+        server = nil
+        seekTarget = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     /// Le système coupe les serveurs d'une app endormie : on en relance un.

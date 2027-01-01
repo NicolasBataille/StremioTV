@@ -21,14 +21,16 @@ actor MatroskaStream {
         let isDefault: Bool
         /// Faux : DTS, TrueHD… que seul l'autre lecteur décode.
         let isReadable: Bool
+        let isSecondary: Bool
 
-        /// Piste à lancer : langue préférée, sinon celle du fichier. `nil` : cette
-        /// langue n'existe que dans un format illisible ici.
+        /// Piste à lancer : langue préférée, sinon celle du fichier. Illisible ici
+        /// seulement si cette langue n'existe sous aucune autre forme.
         static func first(of all: [AudioChoice], preferring preferred: String?) -> AudioChoice? {
-            let usual = all.first(where: \.isDefault) ?? all.first
-            let wanted = preferred.flatMap { name in all.contains { $0.language == name } ? name : nil } ?? usual?.language
-            let readable = all.filter(\.isReadable)
-            let matching = wanted == nil ? readable : readable.filter { $0.language == wanted }
+            let main = all.contains { !$0.isSecondary } ? all.filter { !$0.isSecondary } : all
+            let usual = main.first(where: \.isDefault) ?? main.first
+            let wanted = preferred.flatMap { name in main.contains { $0.language == name } ? name : nil } ?? usual?.language
+            let spoken = main.filter { $0.language == wanted }
+            let matching = spoken.contains(where: \.isReadable) ? spoken.filter(\.isReadable) : spoken
             return matching.first(where: \.isDefault) ?? matching.first
         }
     }
@@ -101,7 +103,8 @@ actor MatroskaStream {
         audioTracks = readable
         audioChoices = file.tracks.filter { $0.kind == .audio }.map { track in
             AudioChoice(number: track.number, language: track.language.map(LanguageNames.display), name: track.name,
-                        isDefault: track.isDefault, isReadable: readable.contains { $0.number == track.number })
+                        isDefault: track.isDefault, isReadable: readable.contains { $0.number == track.number },
+                        isSecondary: track.isSecondary)
         }
         subtitleTracks = file.tracks.filter { $0.kind == .subtitle && $0.isReadable }
 

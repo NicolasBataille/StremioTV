@@ -113,13 +113,35 @@ final class NativePlaybackTests: XCTestCase {
         let choices = try await stream(TestMovie(audioCodec: "A_DTS", englishCodec: "A_AC3")).audioChoices
         XCTAssertEqual(choices.map(\.isReadable), [false, true])
         let french = LanguageNames.display("fre"), english = LanguageNames.display("eng")
-        XCTAssertNil(MatroskaStream.AudioChoice.first(of: choices, preferring: french))
-        XCTAssertNil(MatroskaStream.AudioChoice.first(of: choices, preferring: nil), "sans préférence, la piste principale du fichier")
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: choices, preferring: french)?.number, 2)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: choices, preferring: nil)?.number, 2, "sans préférence, la piste principale du fichier")
         XCTAssertEqual(MatroskaStream.AudioChoice.first(of: choices, preferring: english)?.number, 3)
 
         let readable = try await stream(TestMovie()).audioChoices
         XCTAssertEqual(MatroskaStream.AudioChoice.first(of: readable, preferring: nil)?.number, 2)
         XCTAssertEqual(MatroskaStream.AudioChoice.first(of: readable, preferring: "Klingon")?.number, 2, "langue absente : celle du fichier")
+    }
+
+    /// Le commentaire du réalisateur est souvent en AC-3 quand le film est en DTS.
+    func testCommentaryNeverReplacesTheFilm() {
+        func choice(_ number: UInt64, _ language: String?, readable: Bool, secondary: Bool = false, usual: Bool = false) -> MatroskaStream.AudioChoice {
+            .init(number: number, language: language, name: nil, isDefault: usual, isReadable: readable, isSecondary: secondary)
+        }
+        let film = choice(2, "English", readable: false, usual: true), commentary = choice(3, "English", readable: true, secondary: true)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: [film, commentary], preferring: "English"), film)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: [film, commentary], preferring: nil), film)
+        let compatible = choice(4, "English", readable: true)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: [film, commentary, compatible], preferring: "English")?.number, 4)
+        let unknown = choice(2, nil, readable: false, usual: true)
+        XCTAssertEqual(MatroskaStream.AudioChoice.first(of: [unknown, choice(3, "Français", readable: true)], preferring: nil), unknown,
+                       "langue du film inconnue : on ne la devine pas")
+    }
+
+    func testCommentaryIsRecognised() async throws {
+        for (name, isSecondary) in [("Commentaire audio", true), ("Director's Commentary", true), ("Audio Description", true), ("VFF DTS-HD", false)] {
+            let choices = try await stream(TestMovie(englishName: name)).audioChoices
+            XCTAssertEqual(choices.map(\.isSecondary), [false, isSecondary], name)
+        }
     }
 
     // MARK: - Dolby Vision
@@ -440,12 +462,33 @@ final class PlayerEngineChoiceTests: XCTestCase {
         native.onEvent(.playing)
         (native.currentMs, native.durationMs) = (600_000, 7_200_000)
         native.onEvent(.time)
-        native.onEvent(.needsOther(audioId: 3))
+        native.audioTracks = [(2, "Français"), (3, "English"), (4, "English")].map { EngineTrack(id: $0.0, language: $0.1, name: nil) }
+        native.onEvent(.needsOther(audioId: 4))
         XCTAssertEqual(universal.loaded.map(\.resumeOffsetMs), [600_000])
-        universal.audioTracks = [2, 3].map { EngineTrack(id: $0, language: "Français", name: nil) }
+        // VLC numérote autrement, dans le même ordre.
+        universal.audioTracks = [(-1, nil), (1, "Français"), (2, "English"), (3, "English")].map { EngineTrack(id: $0.0, language: $0.1, name: nil) }
         universal.onEvent(.playing)
         XCTAssertEqual(universal.selectedAudio, [3])
         XCTAssertEqual(failures(), 0)
+    }
+
+    /// Deux pistes de la langue mémorisée : celle que le moteur a choisie reste.
+    func testRememberedLanguageDoesNotOverrideTheEngine() throws {
+        let preferences = PlaybackPreferences(), before = preferences.audioLanguage
+        defer { preferences.audioLanguage = before }
+        preferences.audioLanguage = "English"
+        let (_, native, universal, _) = try makeCore(resumeAt: 0)
+        native.audioTracks = [(2, "English"), (3, "English"), (4, "Français")].map { EngineTrack(id: $0.0, language: $0.1, name: nil) }
+        native.currentAudioId = 3
+        native.onEvent(.playing)
+        XCTAssertEqual(native.selectedAudio, [])
+        XCTAssertTrue(universal.loaded.isEmpty)
+
+        let (_, other, _, _) = try makeCore(resumeAt: 0)
+        other.audioTracks = native.audioTracks
+        other.currentAudioId = 4
+        other.onEvent(.playing)
+        XCTAssertEqual(other.selectedAudio, [2], "dans une autre langue, on y revient")
     }
 }
 
@@ -466,7 +509,7 @@ private final class FakeEngine: PlayerEngine {
     func seek(toMs target: UInt64) {}
     func stop() { isStopped = true }
     var audioTracks: [EngineTrack] = []
-    let currentAudioId: Int32 = -1
+    var currentAudioId: Int32 = -1
     private(set) var selectedAudio: [Int32] = []
     func selectAudio(_ id: Int32) { selectedAudio.append(id) }
     let subtitleTracks: [EngineTrack] = []

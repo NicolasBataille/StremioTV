@@ -15,7 +15,7 @@ class PlayerCoreController: UIViewController {
     var makeUniversal: () -> PlayerEngine = { VLCEngine() }
     var makeNative: (PlaybackRequest) -> PlayerEngine? = { NativeEngine.suits($0) ? NativeEngine() : nil }
     private lazy var engine: PlayerEngine = makeUniversal()
-    private var isNative = false
+    private(set) var isNative = false
 
     let spinner = UIActivityIndicatorView(style: .large)
     let trackController = TrackController()
@@ -23,8 +23,9 @@ class PlayerCoreController: UIViewController {
     private var didResume = false
     private(set) var hasRenderedFirstFrame = false
     private var didApplyPrefs = false
-    /// Piste son à retrouver en passant d'un moteur à l'autre.
-    private var wantedAudioId: Int32?
+    /// Piste son à retrouver en passant d'un moteur à l'autre : ils les numérotent
+    /// chacun à leur façon, mais dans le même ordre.
+    private var wantedAudio: (rank: Int, language: String?)?
     private var lastReportedMs: UInt64 = 0
     /// Dernière position réelle : en fin de média, VLC remet la sienne à zéro.
     private var lastKnownMs: UInt64 = 0
@@ -135,7 +136,7 @@ class PlayerCoreController: UIViewController {
 
     /// Charge et lit une requête (épisode courant ou suivant).
     func loadAndPlay(_ request: PlaybackRequest) {
-        wantedAudioId = nil
+        wantedAudio = nil
         if let native = makeNative(request) {
             load(request, with: native, isNative: true)
         } else {
@@ -286,15 +287,22 @@ class PlayerCoreController: UIViewController {
         if didApplyPrefs { applyPreferredSubtitle() }
     }
 
+    /// Sans la ligne « désactivé » que VLC met en tête.
+    private var audioTracks: [EngineTrack] { engine.audioTracks.filter { $0.id >= 0 } }
+
     /// Remet les langues choisies la dernière fois, une fois la lecture démarrée.
     private func applyPreferredTracks() {
-        if let wanted = wantedAudioId, engine.audioTracks.contains(where: { $0.id == wanted }) {
-            engine.selectAudio(wanted)
+        let tracks = audioTracks
+        if let wanted = wantedAudio, tracks.indices.contains(wanted.rank), tracks[wanted.rank].language == wanted.language {
+            engine.selectAudio(tracks[wanted.rank].id)
         } else if let preferred = prefs.audioLanguage,
-           let match = engine.audioTracks.first(where: { $0.language == preferred }), match.id != engine.currentAudioId {
+           // Entre plusieurs pistes de cette langue, le lecteur d'Apple a déjà
+           // choisi la bonne ; VLC, lui, préfère parfois un commentaire au film.
+           !isNative || tracks.first(where: { $0.id == engine.currentAudioId })?.language != preferred,
+           let match = tracks.first(where: { $0.language == preferred }) {
             engine.selectAudio(match.id)
         }
-        wantedAudioId = nil
+        wantedAudio = nil
         applyPreferredSubtitle()
     }
 
@@ -375,7 +383,7 @@ class PlayerCoreController: UIViewController {
             }
         case .needsOther(let audioId):
             reportProgress()
-            wantedAudioId = audioId
+            wantedAudio = audioTracks.firstIndex { $0.id == audioId }.map { ($0, audioTracks[$0].language) }
             continueWithUniversal()
         case .ended:
             spinner.stopAnimating()

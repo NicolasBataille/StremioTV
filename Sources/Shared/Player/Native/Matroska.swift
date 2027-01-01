@@ -15,6 +15,8 @@ struct MatroskaFile: Sendable {
         var name: String?
         var isDefault = true
         var isForced = false
+        /// Commentaire du réalisateur, description pour malvoyants.
+        var isSecondary = false
         var frameDurationNs: UInt64?
         var width = 0
         var height = 0
@@ -243,6 +245,10 @@ extension MatroskaFile.Track {
         name = entry.child(0x536E)?.string
         isDefault = entry.child(0x88)?.uint != 0
         isForced = entry.child(0x55AA)?.uint == 1
+        // Beaucoup de fichiers ne le disent que dans le nom.
+        let title = (name ?? "").lowercased().filter { !$0.isWhitespace }
+        isSecondary = entry.child(0x55AF)?.uint == 1 || entry.child(0x55AC)?.uint == 1
+            || ["comment", "audiodescription", "descriptive"].contains { title.contains($0) }
         frameDurationNs = entry.child(0x23E383).map(\.uint).flatMap { (1_000_000...10_000_000_000).contains($0) ? $0 : nil }
 
         if let video = entry.child(0xE0) {

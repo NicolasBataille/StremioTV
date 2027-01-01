@@ -94,6 +94,8 @@ final class TouchPlayerViewController: PlayerCoreController {
 
     /// Sans cela la vidéo continuerait à défiler, muette, derrière l'écran éteint.
     @objc private func didEnterBackground() {
+        // Le lecteur d'Apple s'occupe lui-même d'une vidéo encore en ouverture.
+        guard hasRenderedFirstFrame || !isNative else { return }
         if isPlaying { togglePlayPause() } else { reportProgress() }
     }
 
