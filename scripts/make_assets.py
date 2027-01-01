@@ -6,10 +6,11 @@ dépendance externe : PNG fabriqué via zlib. Arborescence Contents.json complè
 """
 import os
 import json
+import math
 import struct
 import zlib
 
-ROOT = os.path.join(os.path.dirname(__file__), "..", "Sources", "Assets.xcassets")
+ROOT = os.path.join(os.path.dirname(__file__), "..", "Sources", "tvOS", "Assets.xcassets")
 BRAND = os.path.join(ROOT, "App Icon & Top Shelf Image.brandassets")
 
 # Palette « Stremio » : violet clair -> violet profond (dégradé vertical).
@@ -17,52 +18,67 @@ TOP = (138, 92, 246)     # #8a5cf6
 BOTTOM = (43, 18, 59)     # #2b123b
 
 
-def write_png(path, w, h, row_func):
-    """row_func(y) -> bytes de longueur w*4 (RGBA)."""
+def write_png(path, w, h, row_func, opaque):
+    """row_func(y) -> bytes d'une ligne, RVB si `opaque`, sinon RVBA."""
     def chunk(typ, data):
         return (struct.pack(">I", len(data)) + typ + data
                 + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff))
-    sig = b"\x89PNG\r\n\x1a\n"
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)  # RGBA 8 bits
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2 if opaque else 6, 0, 0, 0)
     raw = bytearray()
     for y in range(h):
         raw.append(0)            # filtre "none"
         raw += row_func(y)
-    idat = zlib.compress(bytes(raw), 6)
     with open(path, "wb") as f:
-        f.write(sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
 
 
-def gradient_row(y, w, h):
+def gradient(y, h):
     t = y / max(1, h - 1)
-    r = round(TOP[0] * (1 - t) + BOTTOM[0] * t)
-    g = round(TOP[1] * (1 - t) + BOTTOM[1] * t)
-    b = round(TOP[2] * (1 - t) + BOTTOM[2] * t)
-    return bytes((r, g, b, 255)) * w
+    return tuple(round(a * (1 - t) + b * t) for a, b in zip(TOP, BOTTOM))
 
 
-def play_span(y, w, h):
-    """Retourne (x_start, x_end) du triangle « play » sur la ligne y, ou None."""
-    cx, cy = w / 2.0, h / 2.0
-    half = min(w, h) * 0.26          # demi-hauteur du triangle
-    depth = min(w, h) * 0.42          # largeur (pointe à droite)
-    x0 = cx - depth * 0.45
-    dy = abs(y - cy)
-    if dy > half:
-        return None
-    x_end = x0 + depth * (1 - dy / half)
-    return int(round(x0)), int(round(x_end))
+class Play:
+    """Triangle « play » aux coins arrondis et aux bords lissés, centré à l'œil."""
+
+    def __init__(self, w, h):
+        side = min(w, h)
+        self.radius = side * 0.045
+        half, depth = side * 0.205, side * 0.35
+        x0, cy = w / 2 - depth * 0.40, h / 2
+        self.points = [(x0, cy - half), (x0 + depth, cy), (x0, cy + half)]
+        margin = self.radius + 2
+        self.columns = range(int(x0 - margin), int(x0 + depth + margin))
+        self.rows = range(int(cy - half - margin), int(cy + half + margin))
+
+    def coverage(self, x, y):
+        """Part du pixel couverte, 0…1, d'après sa distance au triangle."""
+        px, py = x + 0.5, y + 0.5
+        nearest, inside = float("inf"), True
+        for (ax, ay), (bx, by) in zip(self.points, self.points[1:] + self.points[:1]):
+            ex, ey, vx, vy = bx - ax, by - ay, px - ax, py - ay
+            t = max(0.0, min(1.0, (vx * ex + vy * ey) / (ex * ex + ey * ey)))
+            nearest = min(nearest, math.hypot(vx - ex * t, vy - ey * t))
+            inside = inside and ex * vy - ey * vx >= 0
+        distance = (-nearest if inside else nearest) - self.radius
+        return max(0.0, min(1.0, 0.5 - distance))
 
 
-def triangle_row(y, w, h, opaque_bg):
-    span = play_span(y, w, h)
-    base = gradient_row(y, w, h) if opaque_bg else (b"\x00\x00\x00\x00" * w)
-    if span is None:
-        return base
-    row = bytearray(base)
-    x_start, x_end = span
-    for x in range(max(0, x_start), min(w, x_end)):
-        row[x * 4:x * 4 + 4] = b"\xff\xff\xff\xff"   # blanc
+def background_row(y, w, h):
+    return bytes(gradient(y, h)) * w
+
+
+def play_row(y, w, h, play, opaque):
+    """Le triangle, sur le dégradé si `opaque`, sinon sur du vide."""
+    row = bytearray(background_row(y, w, h) if opaque else b"\xff\xff\xff\x00" * w)
+    if y in play.rows:
+        base = gradient(y, h)
+        for x in play.columns:
+            alpha = play.coverage(x, y)
+            if opaque:
+                row[x * 3:x * 3 + 3] = bytes(round(c + (255 - c) * alpha) for c in base)
+            else:
+                row[x * 4 + 3] = round(255 * alpha)
     return bytes(row)
 
 
@@ -71,40 +87,29 @@ def write_json(path, obj):
         json.dump(obj, f, indent=2)
 
 
-def imageset(dir_path, filename, w, h, opaque_bg):
+def imageset(dir_path, name, w, h, scales, has_play, opaque):
+    """Une image par densité d'écran : l'App Store exige @2x pour l'icône."""
     os.makedirs(dir_path, exist_ok=True)
-    write_png(os.path.join(dir_path, filename), w, h, lambda y: triangle_row(y, w, h, opaque_bg))
+    images = []
+    for scale in scales:
+        sw, sh = w * scale, h * scale
+        filename = name + ("" if scale == 1 else "@%dx" % scale) + ".png"
+        play = Play(sw, sh)
+        write_png(os.path.join(dir_path, filename), sw, sh,
+                  (lambda y: play_row(y, sw, sh, play, opaque)) if has_play else (lambda y: background_row(y, sw, sh)),
+                  opaque)
+        images.append({"idiom": "tv", "filename": filename, "scale": "%dx" % scale})
     write_json(os.path.join(dir_path, "Contents.json"), {
-        "images": [{"idiom": "tv", "filename": filename, "scale": "1x"}],
-        "info": {"author": "xcode", "version": 1},
+        "images": images, "info": {"author": "xcode", "version": 1},
     })
 
 
-def imagestack(stack_path, w, h):
+def imagestack(stack_path, w, h, scales):
     """imagestack à 2 couches : fond dégradé (Back) + triangle blanc (Front)."""
-    os.makedirs(stack_path, exist_ok=True)
-    # Back = dégradé plein
-    back = os.path.join(stack_path, "Back.imagestacklayer")
-    os.makedirs(back, exist_ok=True)
-    write_json(os.path.join(back, "Contents.json"), {"info": {"author": "xcode", "version": 1}})
-    back_set = os.path.join(back, "Content.imageset")
-    os.makedirs(back_set, exist_ok=True)
-    write_png(os.path.join(back_set, "back.png"), w, h, lambda y: gradient_row(y, w, h))
-    write_json(os.path.join(back_set, "Contents.json"), {
-        "images": [{"idiom": "tv", "filename": "back.png", "scale": "1x"}],
-        "info": {"author": "xcode", "version": 1},
-    })
-    # Front = triangle blanc sur transparent
-    front = os.path.join(stack_path, "Front.imagestacklayer")
-    os.makedirs(front, exist_ok=True)
-    write_json(os.path.join(front, "Contents.json"), {"info": {"author": "xcode", "version": 1}})
-    front_set = os.path.join(front, "Content.imageset")
-    os.makedirs(front_set, exist_ok=True)
-    write_png(os.path.join(front_set, "front.png"), w, h, lambda y: triangle_row(y, w, h, False))
-    write_json(os.path.join(front_set, "Contents.json"), {
-        "images": [{"idiom": "tv", "filename": "front.png", "scale": "1x"}],
-        "info": {"author": "xcode", "version": 1},
-    })
+    for layer, name, has_play, opaque in (("Back", "back", False, True), ("Front", "front", True, False)):
+        path = os.path.join(stack_path, layer + ".imagestacklayer")
+        imageset(os.path.join(path, "Content.imageset"), name, w, h, scales, has_play, opaque)
+        write_json(os.path.join(path, "Contents.json"), {"info": {"author": "xcode", "version": 1}})
     write_json(os.path.join(stack_path, "Contents.json"), {
         "info": {"author": "xcode", "version": 1},
         "layers": [{"filename": "Front.imagestacklayer"}, {"filename": "Back.imagestacklayer"}],
@@ -115,10 +120,10 @@ def main():
     os.makedirs(BRAND, exist_ok=True)
     write_json(os.path.join(ROOT, "Contents.json"), {"info": {"author": "xcode", "version": 1}})
 
-    imagestack(os.path.join(BRAND, "App Icon.imagestack"), 400, 240)
-    imagestack(os.path.join(BRAND, "App Icon - App Store.imagestack"), 1280, 768)
-    imageset(os.path.join(BRAND, "Top Shelf Image.imageset"), "top_shelf.png", 1920, 720, True)
-    imageset(os.path.join(BRAND, "Top Shelf Image Wide.imageset"), "top_shelf_wide.png", 2320, 720, True)
+    imagestack(os.path.join(BRAND, "App Icon.imagestack"), 400, 240, (1, 2))
+    imagestack(os.path.join(BRAND, "App Icon - App Store.imagestack"), 1280, 768, (1,))
+    imageset(os.path.join(BRAND, "Top Shelf Image.imageset"), "top_shelf", 1920, 720, (1, 2), True, True)
+    imageset(os.path.join(BRAND, "Top Shelf Image Wide.imageset"), "top_shelf_wide", 2320, 720, (1, 2), True, True)
 
     write_json(os.path.join(BRAND, "Contents.json"), {
         "assets": [
