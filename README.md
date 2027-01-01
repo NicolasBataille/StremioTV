@@ -173,7 +173,7 @@ pu la lire. Les autres apps Stremio partagent ces données.
 
 - Pas de Trakt.
 - Blu-ray en Dolby Vision (profil 7) : lus en HDR10, l'Apple TV ne connaît pas ce profil.
-- HDR avec seulement du son DTS ou TrueHD, ou sans index : lus par VLC, sans passer la télé en HDR.
+- HDR dont la langue voulue n'existe qu'en DTS ou TrueHD, ou fichier sans index : lus par VLC, sans passer la télé en HDR.
 - Lecture torrent native non incluse (RealDebrid couvre le besoin).
 - Re-signer ~1×/an (profils de dev, hors App Store).
 
