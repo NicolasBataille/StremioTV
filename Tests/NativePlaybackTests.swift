@@ -302,11 +302,13 @@ final class RangeReaderTests: XCTestCase {
 
 @MainActor
 final class PlayerEngineChoiceTests: XCTestCase {
+    private var positions: [UInt64] = []
+
     private func makeCore(resumeAt: UInt64 = 90_000) throws -> (PlayerCoreController, native: FakeEngine, universal: FakeEngine, failures: () -> Int) {
         var failed = 0
         let request = PlaybackRequest(url: try XCTUnwrap(URL(string: "https://cdn.example/film.mkv")), metaId: "tt1", type: "movie", name: "Film",
                                       poster: nil, videoId: "tt1", resumeOffsetMs: resumeAt, subtitles: [], range: .hdr)
-        let core = PlayerCoreController(request: request, events: PlayerEvents(onFailed: { failed += 1 }))
+        let core = PlayerCoreController(request: request, events: PlayerEvents(onProgress: { _, position, _ in self.positions.append(position) }, onFailed: { failed += 1 }))
         let native = FakeEngine(), universal = FakeEngine()
         core.makeNative = { $0.range == .standard ? nil : native }
         core.makeUniversal = { universal }
@@ -342,6 +344,7 @@ final class PlayerEngineChoiceTests: XCTestCase {
         native.onEvent(.failed(canTryOther: true))
         XCTAssertTrue(universal.loaded.isEmpty)
         XCTAssertEqual(failures(), 1)
+        XCTAssertEqual(positions.last, 5_000, "la source suivante reprend à l'image près")
     }
 }
 

@@ -55,6 +55,7 @@ final class TVPlayerViewController: PlayerCoreController {
             onPlaceholder: { session.playerDidGetPlaceholder() },
             onClose: onClose
         ))
+        session.askPosition = { [weak self] in self?.reportProgress() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) non supporté") }

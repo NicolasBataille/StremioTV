@@ -84,6 +84,8 @@ final class PlaybackSession: Identifiable {
     @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var requestedStream: StreamItem?
+    /// Demande au lecteur sa position exacte : il ne l'annonce que toutes les 20 s.
+    @ObservationIgnored var askPosition: () -> Void = {}
 
     init(meta: MetaDetail, video: MetaVideo?, resumeMs: UInt64, stream: StreamItem? = nil,
          addons: [InstalledAddon], library: LibraryStore) {
@@ -129,6 +131,7 @@ final class PlaybackSession: Identifiable {
 
     func play(_ ranked: RankedStream) {
         failedIds.remove(ranked.id)
+        askPosition()
         launch(ranked, at: lastOffset ?? resumeMs)
     }
 

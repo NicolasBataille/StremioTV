@@ -416,7 +416,7 @@ final class NativeEngine: NSObject, PlayerEngine {
     // MARK: - Mode de l'écran
 
     /// Met la télé dans le mode de la vidéo (HDR, Dolby Vision, 24 images par
-    /// seconde), si « Adapter le contenu » est activé dans ses réglages.
+    /// seconde), si « Adapter au contenu » est activé dans ses réglages.
     private func matchDisplay(_ format: CMFormatDescription?, rate: Float) async {
         #if os(tvOS)
         // Un fichier déjà sur l'appareil s'ouvre avant que l'écran soit en place.

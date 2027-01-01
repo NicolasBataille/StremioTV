@@ -355,7 +355,9 @@ class PlayerCoreController: UIViewController {
                 load(currentRequest, with: makeUniversal(), isNative: false)
                 externalSubtitles = arrived
             } else {
-                spinner.stopAnimating(); events.onFailed()
+                spinner.stopAnimating()
+                reportLastKnown()
+                events.onFailed()
             }
         case .ended:
             spinner.stopAnimating()
@@ -366,7 +368,7 @@ class PlayerCoreController: UIViewController {
             } else if wasCutShort {
                 // VLC annonce aussi la « fin » quand le réseau lâche : la
                 // position est gardée, et la lecture reprend ailleurs.
-                if isPositionTrusted { events.onProgress(currentRequest.videoId, lastKnownMs, durationMs) }
+                reportLastKnown()
                 events.onFailed()
             } else {
                 reportEnd(); events.onEnded()
@@ -390,6 +392,12 @@ class PlayerCoreController: UIViewController {
         if pendingSeekMs == nil, currentMs + 15_000 >= currentRequest.resumeOffsetMs { isPositionTrusted = true }
         onTimeUpdate(currentMs: positionMs, durationMs: durationMs, position: ratio(of: positionMs))
         if abs(Int64(positionMs) - Int64(lastReportedMs)) > 20_000 { reportProgress() }
+    }
+
+    /// La source lâche : la suivante reprend là où l'image s'est arrêtée.
+    private func reportLastKnown() {
+        guard hasRenderedFirstFrame, isPositionTrusted, lastKnownMs > 0 else { return }
+        events.onProgress(currentRequest.videoId, lastKnownMs, durationMs)
     }
 
     private func rejectsPlaceholder() -> Bool {

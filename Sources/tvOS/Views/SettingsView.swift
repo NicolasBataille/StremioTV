@@ -66,7 +66,7 @@ struct SettingsView: View {
                 preferences.quality = quality
             }
             row("HDR et Dolby Vision", value: nativeHDR ? "Activé" : "Désactivé",
-                detail: "Lus par le lecteur d’Apple. Pour que la télé change de mode : Réglages de l’Apple TV, Vidéo et audio, Adapter le contenu.") {
+                detail: "Lus par le lecteur d’Apple. Pour que la télé change de mode : Réglages de l’Apple TV, Vidéo et audio, Adapter au contenu.") {
                 nativeHDR.toggle()
                 preferences.usesNativeHDR = nativeHDR
             }

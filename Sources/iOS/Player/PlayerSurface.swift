@@ -46,6 +46,7 @@ final class TouchPlayerViewController: PlayerCoreController {
         self.metrics = metrics
         overlay.info = info
         super.init(request: request, events: events)
+        info.session?.askPosition = { [weak self] in self?.reportProgress() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) non supporté") }
