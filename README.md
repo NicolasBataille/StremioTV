@@ -9,7 +9,7 @@ contenu directement sur l'appareil — **sans mirroring** :
   pistes) — livrée sur **TestFlight**.
 - **Apple TV** (`StremioTV`) : app **télécommande / focus** d'origine.
 
-Le code métier (modèles, services, view-models, cœur de lecture VLC) est
+Le code métier (modèles, services, view-models, cœur de lecture) est
 **partagé** entre les deux plateformes ; seules les vues diffèrent.
 
 > Pourquoi ce projet ? En juin 2026, Stremio a été retiré de l'App Store (iOS/tvOS)
@@ -20,14 +20,15 @@ Le code métier (modèles, services, view-models, cœur de lecture VLC) est
 
 ## Fonctionnalités
 
-- **Compte Stremio** : connexion par e-mail, clé de session dans le **Keychain**, ouverture immédiate ensuite (une coupure réseau ne déconnecte pas).
+- **Compte Stremio** : connexion par e-mail, ou en scannant un QR code sur la télé ; clé de session dans le **Keychain**, ouverture immédiate ensuite (une coupure réseau ne déconnecte pas).
 - **Add-ons du compte** récupérés automatiquement (`addonCollectionGet`), y compris **RealDebrid** ; ajout manuel possible.
 - **Accueil** : le titre visé remplit l'écran ; rangées « Reprendre », « Bientôt dans tes séries », puis les catalogues.
 - **Films / Séries** : tous les catalogues, filtrables par genre, sans limite de page.
 - **Épisodes et films à venir** : annoncés « À venir » avec leur date, partout où ils apparaissent.
 - **Lecture en un geste** : la meilleure source est choisie seule (qualité, langue, taille, même version d'un épisode à l'autre) ; si elle ne répond pas, la suivante prend le relais. Le choix manuel reste possible.
 - **Lecteur VLCKit** (HLS, MP4, **MKV**, AVI…) : avance cumulée ou rapide, sous-titres (intégrés et add-ons, décalage), audio, épisodes, sources, épisode suivant automatique.
-- **Progression** enregistrée sur le compte, avec les règles de Stremio (`stremio-core`).
+- **HDR et Dolby Vision** : ces vidéos passent par le lecteur d'Apple, MKV compris, avec leurs vraies couleurs et le son Atmos. La télé change de mode si « Adapter au contenu » est activé sur l'Apple TV.
+- **Progression** enregistrée sur le compte, avec les règles de Stremio (`stremio-core`). Sans réseau, elle est gardée sur l'appareil et envoyée au retour.
 - **Bibliothèque**, **recherche** dans tous les add-ons, **mode invité** (Cinemeta), **téléchargements** sur iPhone / iPad.
 
 ### Télécommande (Apple TV)
@@ -118,7 +119,9 @@ xcodebuild test -project StremioTV.xcodeproj -scheme StremioTV \
 
 Les add-ons **debrid** (RealDebrid via Torrentio/Comet/MediaFusion…) renvoient des
 **URLs HTTPS directes**, lues par **VLCKit** — donc **HLS, MP4, MKV, AVI…** sans
-distinction (là où AVPlayer échouerait sur le MKV, très fréquent). Comme ils sont
+distinction (là où AVPlayer échouerait sur le MKV, très fréquent). Les vidéos HDR
+et Dolby Vision, que VLC ne sait pas afficher comme telles, sont réemballées au
+vol pour AVPlayer, sans conversion. Comme ils sont
 dans ta collection de compte, ils arrivent automatiquement après connexion.
 
 Les flux **torrent purs** (`infoHash` sans `url`) ne sont pas lisibles directement :
@@ -139,7 +142,11 @@ Sources/
     Playback/                 StreamResolver (interroge les add-ons), StreamRanking
                               (classe les sources), PlaybackSession (une séance :
                               source, repli, épisode suivant, progression)
-    Player/VLCPlayerCore      cœur de lecture VLC (TVVLCKit / MobileVLCKit)
+    Player/PlayerCore         cœur de lecture : choix du moteur, reprise, pannes
+    Player/VLCEngine          moteur VLC (TVVLCKit / MobileVLCKit)
+    Player/Native/            moteur d'Apple pour le HDR et le Dolby Vision :
+                              lecture du MKV par morceaux, réemballage en MP4
+                              servi en local, sous-titres
     ViewModels/               Home, CatalogGrid, Detail, Search (@Observable)
     Design/                   couleurs, typographie, images et logos
   tvOS/                       ── Apple TV (focus / télécommande) ──
@@ -165,7 +172,8 @@ pu la lire. Les autres apps Stremio partagent ces données.
 ## Limites connues
 
 - Pas de Trakt.
-- Dolby Vision sans couche HDR10 : couleurs faussées par VLC 3, ces sources passent après les autres.
+- Blu-ray en Dolby Vision (profil 7) : lus en HDR10, l'Apple TV ne connaît pas ce profil.
+- HDR avec seulement du son DTS ou TrueHD, ou sans index : lus par VLC, sans passer la télé en HDR.
 - Lecture torrent native non incluse (RealDebrid couvre le besoin).
 - Re-signer ~1×/an (profils de dev, hors App Store).
 
