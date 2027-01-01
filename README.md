@@ -20,22 +20,33 @@ Le code métier (modèles, services, view-models, cœur de lecture VLC) est
 
 ## Fonctionnalités
 
-- **Connexion au compte Stremio** (e-mail / mot de passe), authKey stocké dans le **Keychain**, session restaurée au lancement (`loginWithToken`).
-- **Récupération automatique des add-ons du compte** via `addonCollectionGet` — y compris ton add-on **RealDebrid**.
-- **Accueil** : une rangée par catalogue, posters focusables, lien « Tout voir ».
-- **Recherche** multi-add-ons.
-- **Catalogues paginés** (chargement progressif via l'extra `skip`).
-- **Fiches** films & séries (synopsis, note IMDb, liste d'épisodes).
-- **Lecture universelle (VLCKit)** : HLS, MP4, **MKV**, AVI… tout ce que RealDebrid renvoie (avec contrôles télécommande : play/pause, saut ±15 s, progression).
-- **Réglages** : compte (connexion/déconnexion, rafraîchir), add-ons (compte + manuels), ajout manuel.
-- **Mode invité** (Cinemeta) sans compte.
-- **App Icon / Top Shelf** (brand assets tvOS).
+- **Compte Stremio** : connexion par e-mail, clé de session dans le **Keychain**, ouverture immédiate ensuite (une coupure réseau ne déconnecte pas).
+- **Add-ons du compte** récupérés automatiquement (`addonCollectionGet`), y compris **RealDebrid** ; ajout manuel possible.
+- **Accueil** : le titre visé remplit l'écran ; rangées « Reprendre », « Bientôt dans tes séries », puis les catalogues.
+- **Films / Séries** : tous les catalogues, filtrables par genre, sans limite de page.
+- **Épisodes et films à venir** : annoncés « À venir » avec leur date, partout où ils apparaissent.
+- **Lecture en un geste** : la meilleure source est choisie seule (qualité, langue, taille, même version d'un épisode à l'autre) ; si elle ne répond pas, la suivante prend le relais. Le choix manuel reste possible.
+- **Lecteur VLCKit** (HLS, MP4, **MKV**, AVI…) : avance cumulée ou rapide, sous-titres (intégrés et add-ons, décalage), audio, épisodes, sources, épisode suivant automatique.
+- **Progression** enregistrée sur le compte, avec les règles de Stremio (`stremio-core`).
+- **Bibliothèque**, **recherche** dans tous les add-ons, **mode invité** (Cinemeta), **téléchargements** sur iPhone / iPad.
+
+### Télécommande (Apple TV)
+
+| Touche | Dans les menus | Dans le lecteur |
+|---|---|---|
+| **Retour** | remonte d'un niveau ; quitte l'app depuis l'Accueil seulement | ferme ce qui est ouvert, puis la vidéo |
+| **Clic** | ouvre | pause / lecture |
+| **⏯** | lance la lecture (carte « Reprendre », fiche, épisode) | pause / lecture |
+| **◀ ▶** | se déplacer | −10 s / +10 s, les appuis s'additionnent ; maintenus : avance rapide |
+| **▲ ▼** | se déplacer | sous-titres, audio, épisodes, source |
+| **Glissement** | se déplacer | déplacement précis, barre affichée ou en pause |
+| **Clic long** | options du titre (retirer de « Reprendre », choisir la source) | |
 
 ## Qualité / tests
 
-- `swiftc -typecheck` contre le SDK **tvOS 26.5** : **0 erreur**.
-- **15 tests unitaires XCTest** (décodage Manifest/Catalog/Meta/Stream/AddonCollection, erreurs API, normalisation d'URL, classification des flux, repository) : **tous verts** sur l'émulateur.
-- **Tests UI XCUITest** sur l'émulateur Apple TV : écran de connexion + parcours invité → accueil → **chargement réel des catalogues Cinemeta**.
+- **Tests unitaires** : décodage des réponses réelles, épisodes à venir, reprise, classement des sources, pagination, dates.
+- **Tests d'interface** sur simulateur Apple TV et iPhone / iPad, dont `BackNavigationUITests` : Retour ne quitte jamais l'app depuis une page, un chargement ou le lecteur.
+- `UITests/RemoteScriptUITests.swift` rejoue une suite de touches de télécommande et prend des captures (outil de mise au point).
 
 Contrat de l'API compte vérifié à la source (`Stremio/stremio-core`) :
 `POST https://api.strem.io/api/login` → `{result:{authKey,user}}` ;
@@ -93,10 +104,15 @@ xcodebuild test -project StremioTV.xcodeproj -scheme StremioTV \
 
 ## 3. Déployer sur ta vraie Apple TV
 
-1. **Signing** (cible StremioTV → Signing & Capabilities) : *Automatically manage signing* + ton **Team** Apple Developer. Adapte le **Bundle Identifier** si besoin (ex. `com.tonnom.stremiotv`). Profil de dev valable **~1 an**.
-2. **Appairer l'Apple TV** (même réseau) : Apple TV → *Réglages → Télécommandes et appareils → Remote App et appareils*, puis Xcode → *Window → Devices and Simulators* → **Pair** + code à l'écran.
-3. Sélectionne l'Apple TV comme destination → **▶︎ Run**. (Au 1er lancement : *Réglages → Général → VPN et gestion des appareils* de l'Apple TV pour faire confiance au certificat.)
-4. Dans l'app : **connexion à ton compte Stremio** → tes add-ons (dont RealDebrid) sont chargés automatiquement.
+1. **Appairer l'Apple TV** (même réseau) : Apple TV → *Réglages → Télécommandes et appareils → Remote App et appareils*, puis Xcode → *Window → Devices and Simulators* → **Pair** + code à l'écran.
+2. Compiler, signer, installer et lancer :
+
+   ```bash
+   APPLE_TEAM_ID=XXXXXXXXXX scripts/deploy_appletv.sh "Nom de l'Apple TV"
+   ```
+
+   Si une version est déjà installée sous un autre identifiant, passe-le dans `BUNDLE_ID` : elle est mise à jour sur place et la session est conservée.
+3. Au 1er lancement : *Réglages → Général → VPN et gestion des appareils* de l'Apple TV pour faire confiance au certificat.
 
 ## RealDebrid / lecture
 
@@ -106,7 +122,7 @@ distinction (là où AVPlayer échouerait sur le MKV, très fréquent). Comme il
 dans ta collection de compte, ils arrivent automatiquement après connexion.
 
 Les flux **torrent purs** (`infoHash` sans `url`) ne sont pas lisibles directement :
-l'app les affiche mais les marque non lisibles (il faudrait le streaming-server
+l'app les met de côté et dit combien (il faudrait le streaming-server
 `Stremio/stremio-service` sur le réseau). Avec RealDebrid, ce cas ne se présente pas.
 
 ## Architecture
@@ -152,7 +168,8 @@ scripts/test_account.sh       teste le pipeline compte+RealDebrid (sortie caviar
 
 ## Limites connues
 
-- Pas encore de sync « Continuer à regarder » / progression / Trakt.
+- Les épisodes marqués « vus » sur le compte sont lus, pas encore écrits. Pas de Trakt.
+- Dolby Vision sans couche HDR10 : couleurs faussées par VLC 3, ces sources passent après les autres.
 - Lecture torrent native non incluse (RealDebrid couvre le besoin).
 - Re-signer ~1×/an (profils de dev, hors App Store).
 

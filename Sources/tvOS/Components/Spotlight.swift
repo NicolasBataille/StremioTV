@@ -8,7 +8,10 @@ struct SpotlightItem: Equatable {
     var resume: LibraryItem?
     var upcoming: HomeViewModel.UpcomingEpisode?
 
-    static func == (lhs: SpotlightItem, rhs: SpotlightItem) -> Bool { lhs.key == rhs.key }
+    /// La date compte : SwiftUI s'y fie pour redessiner après une lecture.
+    static func == (lhs: SpotlightItem, rhs: SpotlightItem) -> Bool {
+        lhs.key == rhs.key && lhs.resume?.mtime == rhs.resume?.mtime
+    }
 }
 
 /// Suit le focus avec un léger retard : en traversant une rangée à toute
@@ -20,18 +23,23 @@ final class SpotlightModel {
     private(set) var detail: MetaDetail?
 
     @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var target: SpotlightItem?
     @ObservationIgnored private var details: [String: MetaDetail] = [:]
 
     func show(_ next: SpotlightItem, addons: [InstalledAddon], after delay: Duration = .milliseconds(220)) {
+        // Déjà affiché ou en route : surtout ne pas interrompre son chargement.
+        guard next != target else { return }
+        target = next
         work?.cancel()
-        guard next != item else { return }
         let isFirst = item == nil
         work = Task {
             if !isFirst { try? await Task.sleep(for: delay) }
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
-                item = next
-                detail = details[next.meta.id]
+            if next != item {
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    item = next
+                    detail = details[next.meta.id]
+                }
             }
             guard details[next.meta.id] == nil, needsDetail(next) else { return }
             let type = next.meta.type ?? "movie"

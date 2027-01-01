@@ -89,9 +89,14 @@ struct FailureStage: View {
                     message(failure.message)
                 }
                 HStack(spacing: 22) {
-                    Button(upcomingDate == nil ? "Retour" : "D’accord", action: onClose)
-                        .buttonStyle(PillButtonStyle(role: .primary))
-                    if failure != .noProvider {
+                    if failure == .allFailed {
+                        Button("Réessayer") { session.searchAnyway() }.buttonStyle(PillButtonStyle(role: .primary))
+                        Button("Retour", action: onClose).buttonStyle(PillButtonStyle())
+                    } else {
+                        Button(upcomingDate == nil ? "Retour" : "D’accord", action: onClose)
+                            .buttonStyle(PillButtonStyle(role: .primary))
+                    }
+                    if failure != .noProvider, failure != .allFailed {
                         Button(upcomingDate == nil ? "Réessayer" : "Chercher quand même") { session.searchAnyway() }
                             .buttonStyle(PillButtonStyle())
                     }

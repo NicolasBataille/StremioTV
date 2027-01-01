@@ -130,7 +130,7 @@ private struct CatalogResults: View {
                 ForEach(0..<14, id: \.self) { _ in TilePlaceholder() }
             }
         } else {
-            PosterGrid(metas: model.metas) { Task { await model.loadMore() } }
+            PosterGrid(metas: model.metas, onReachEnd: { Task { await model.loadMore() } })
             if model.isLoading { ProgressView().frame(maxWidth: .infinity).padding(40) }
         }
     }

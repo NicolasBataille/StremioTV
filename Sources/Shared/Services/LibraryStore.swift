@@ -2,7 +2,12 @@ import Foundation
 import Observation
 
 /// Bibliothèque de l'utilisateur + progression de visionnage, synchronisée avec
-/// le compte Stremio via l'API datastore. Lit l'authKey dans le Keychain.
+/// le compte Stremio via l'API datastore.
+///
+/// Le compte est partagé avec les autres apps Stremio, et un envoi remplace tout
+/// l'élément. Règle : **on ne réécrit jamais une copie ancienne ou inventée**.
+/// Chaque changement est rejoué sur la version du serveur, relue si besoin ; si
+/// elle est illisible, rien n'est envoyé.
 @Observable
 @MainActor
 final class LibraryStore {
@@ -12,9 +17,30 @@ final class LibraryStore {
     /// bibliothèque vide veut seulement dire « pas encore arrivée ».
     private(set) var hasLoaded = false
 
-    private let api = StremioAPIClient()
-    private let keychain = KeychainStore()
-    private var authKey: String? { keychain.get("authKey") }
+    /// Faux sans compte : une clé peut rester dans le Trousseau (session non
+    /// restaurée), l'invité ne doit pas écrire avec.
+    @ObservationIgnored var usesAccount = true
+
+    @ObservationIgnored private let api: StremioAPIClient
+    @ObservationIgnored private let readAuthKey: () -> String?
+    private var authKey: String? { usesAccount ? readAuthKey() : nil }
+
+    /// Dernière version connue du serveur, et quand elle a été lue ou écrite.
+    @ObservationIgnored private var remote: [String: (item: LibraryItem, date: Date)] = [:]
+    /// Changements affichés mais pas encore confirmés, par titre.
+    @ObservationIgnored private var pending: [String: Int] = [:]
+    @ObservationIgnored private var lastWrite: Task<Void, Never>?
+    @ObservationIgnored private var lastRefresh: Date?
+
+    /// Au-delà, la version connue est relue avant d'écrire.
+    @ObservationIgnored private let freshness: TimeInterval
+
+    init(api: StremioAPIClient = StremioAPIClient(), freshness: TimeInterval = 300,
+         authKey: @escaping () -> String? = { KeychainStore().get("authKey") }) {
+        self.api = api
+        self.freshness = freshness
+        self.readAuthKey = authKey
+    }
 
     // MARK: Vues dérivées
 
@@ -35,104 +61,121 @@ final class LibraryStore {
     func item(for metaId: String) -> LibraryItem? { items.first { $0.id == metaId } }
     func isSaved(_ metaId: String) -> Bool { item(for: metaId)?.isInLibrary ?? false }
 
-    // MARK: Synchronisation
+    // MARK: Lecture
 
     func refresh() async {
         defer { hasLoaded = true }
         guard let key = authKey else { items = []; return }
         isLoading = true
         defer { isLoading = false }
-        if let library = try? await api.libraryGet(authKey: key) {
-            items = library
-        }
+        let asked = Date()
+        guard let found = try? await api.libraryGet(authKey: key), authKey == key else { return }
+        lastRefresh = Date()
+        // Un titre modifié ici entre-temps garde sa version, plus récente.
+        let keep = Set(pending.keys).union(remote.filter { $0.value.date > asked }.keys)
+        items = found.filter { !keep.contains($0.id) } + items.filter { keep.contains($0.id) }
+        for item in found where !keep.contains(item.id) { remote[item.id] = (item, asked) }
     }
 
-    func clear() { items = []; hasLoaded = false }
+    /// Retour dans l'app : on a pu regarder la suite sur un autre appareil.
+    func refreshIfStale(after delay: TimeInterval = 60) async {
+        guard authKey != nil, !isLoading else { return }
+        if let lastRefresh, Date().timeIntervalSince(lastRefresh) < delay { return }
+        await refresh()
+    }
+
+    func clear() {
+        items = []
+        remote = [:]
+        lastRefresh = nil
+        hasLoaded = false
+    }
+
+    // MARK: Changements
 
     /// Ajoute / retire de la bibliothèque sauvegardée.
     func setSaved(metaId: String, type: String, name: String, poster: String?, saved: Bool) async {
-        guard let key = authKey else { return }
-        var item = item(for: metaId) ?? LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
-        item.removed = !saved
-        item.temp = false
-        item.mtime = DateParsing.nowString()
-        upsert(item)
-        await push(item, key: key)
+        let new = LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
+        await change(metaId, orCreate: new) { item in
+            item.removed = !saved
+            item.temp = false
+            return true
+        }
     }
 
-    /// Enregistre la progression de lecture (reprise + marquage vu au-delà de 70 %).
+    /// Enregistre la progression, selon les règles de Stremio (`TimeChanged` de
+    /// `stremio-core`). `videos` : tous les épisodes de la série, nécessaires
+    /// pour noter celui-ci comme vu.
     func recordProgress(
         metaId: String, type: String, name: String, poster: String?,
-        videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64
+        videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64, videos: [MetaVideo] = []
     ) async {
-        guard let key = authKey else { return }
-        var item = item(for: metaId) ?? LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
-
-        // Changement d'épisode : on repart de zéro pour celui-ci.
-        if let videoId, item.state.videoId != videoId {
-            item.state.videoId = videoId
-            item.state.timeWatched = 0
-            item.state.flaggedWatched = 0
-        } else if item.state.videoId == nil {
-            item.state.videoId = videoId
+        let new = LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
+        await change(metaId, orCreate: new) { item in
+            item.recordProgress(videoId: videoId, offset: timeOffsetMs, duration: durationMs, videos: videos)
+            return true
         }
-
-        item.state.timeOffset = timeOffsetMs
-        if durationMs > 0 { item.state.duration = durationMs }
-        item.state.lastWatched = DateParsing.nowString()
-        if durationMs > 0, Double(timeOffsetMs) > Double(durationMs) * 0.7 {
-            item.state.flaggedWatched = 1
-        }
-        item.mtime = DateParsing.nowString()
-
-        upsert(item)
-        await push(item, key: key)
     }
 
     /// Fin de lecture, selon la règle de Stremio : au-delà de 90 %, la reprise
     /// passe à l'épisode suivant déjà sorti, ou le titre quitte « Reprendre ».
     func finishPlayback(metaId: String, videoId: String, next: MetaVideo?) async {
-        guard var item = item(for: metaId), item.state.videoId == videoId,
-              item.progress >= SeriesGuide.creditsThreshold else { return }
-        if let next {
-            item.state.videoId = next.id
-            item.state.overallTimeWatched += item.state.timeWatched
-            item.state.timeWatched = 0
-            item.state.flaggedWatched = 0
-            item.state.timeOffset = 1
-        } else {
-            item.state.timeOffset = 0
+        await change(metaId, orCreate: nil) { item in
+            guard item.state.videoId == videoId, item.progress >= SeriesGuide.creditsThreshold else { return false }
+            item.finish(next: next)
+            return true
         }
-        await save(item)
     }
 
     /// Retire un titre de « Reprendre » sans toucher à la bibliothèque.
     func removeFromContinueWatching(_ metaId: String) async {
-        guard var item = item(for: metaId) else { return }
-        item.state.timeOffset = 0
-        await save(item)
+        await change(metaId, orCreate: nil) { item in
+            item.state.timeOffset = 0
+            return true
+        }
     }
 
-    /// Envois un par un, dans l'ordre : deux écritures rapprochées (progression
-    /// puis fin d'épisode) ne doivent pas se croiser sur le réseau.
-    @ObservationIgnored private var lastPush: Task<Void, Never>?
-
-    private func push(_ item: LibraryItem, key: String) async {
-        let previous = lastPush, api = api
+    /// Applique `edit` tout de suite à l'écran, puis au compte. Les envois se
+    /// suivent un par un : progression et fin d'épisode ne se croisent pas.
+    /// `edit` renvoie `false` s'il n'y a finalement rien à changer.
+    private func change(_ id: String, orCreate new: LibraryItem?, _ edit: @escaping (inout LibraryItem) -> Bool) async {
+        guard let key = authKey else { return }
+        if var shown = item(for: id) ?? new, edit(&shown) {
+            shown.mtime = DateParsing.nowString()
+            upsert(shown)
+        }
+        pending[id, default: 0] += 1
+        let previous = lastWrite
         let task = Task {
             await previous?.value
-            await api.libraryPut(authKey: key, items: [item])
+            await write(id, orCreate: new, key: key, edit)
         }
-        lastPush = task
+        lastWrite = task
         await task.value
     }
 
-    private func save(_ item: LibraryItem) async {
-        guard let key = authKey else { return }
-        var item = item
+    private func write(_ id: String, orCreate new: LibraryItem?, key: String, _ edit: (inout LibraryItem) -> Bool) async {
+        defer {
+            let left = (pending[id] ?? 1) - 1
+            pending[id] = left > 0 ? left : nil
+        }
+        let known: LibraryItem?
+        if let copy = remote[id], Date().timeIntervalSince(copy.date) < freshness {
+            known = copy.item
+        } else {
+            guard let found = try? await api.libraryGet(authKey: key, ids: [id]) else { return }
+            known = found.first { $0.id == id }
+        }
+        guard var item = known ?? new, edit(&item), authKey == key else { return }
         item.mtime = DateParsing.nowString()
-        upsert(item)
-        await push(item, key: key)
+        let accepted = await api.libraryPut(authKey: key, items: [item])
+        guard authKey == key else { return }      // déconnecté entre-temps
+        if accepted {
+            remote[id] = (item, Date())
+        } else {
+            remote[id] = nil      // état du serveur incertain : à relire
+        }
+        if pending[id] == 1 { upsert(item) }
     }
 
     private func upsert(_ item: LibraryItem) {

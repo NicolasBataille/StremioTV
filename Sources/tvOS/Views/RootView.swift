@@ -4,6 +4,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(SessionStore.self) private var session
     @Environment(PlaybackCenter.self) private var playback
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var playback = playback
@@ -19,6 +20,9 @@ struct RootView: View {
             PlayerScreen(session: current)
         }
         .task { await start() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, session.status == .loggedIn { Task { await session.library.refreshIfStale() } }
+        }
     }
 
     private func start() async {

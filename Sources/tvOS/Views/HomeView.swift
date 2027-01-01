@@ -11,7 +11,6 @@ struct HomeView: View {
     @State private var spotlight = SpotlightModel()
     @State private var resuming: String?
     @State private var hasLanded = false
-    @State private var isVisible = false
     @FocusState private var focus: String?
 
     private static let infoHeight: CGFloat = 462
@@ -34,15 +33,13 @@ struct HomeView: View {
         .task(id: repo.addons.map(\.id)) { await model.load(addons: repo.addons) }
         .task(id: followedSeries.map(\.id)) { await model.loadUpcoming(series: followedSeries) }
         .onChange(of: focus) { _, key in
-            if let key {
-                if let item = item(for: key) { spotlight.show(item, addons: repo.addons) }
-            } else if isVisible, playback.session == nil, let firstItem {
-                // Remontée au menu : les rangées reviennent en haut, l'image aussi.
-                spotlight.show(firstItem, addons: repo.addons, after: .milliseconds(500))
-            }
+            if let key, let item = item(for: key) { spotlight.show(item, addons: repo.addons) }
         }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+            // Remontée au menu : les rangées reviennent en haut, l'image aussi.
+            guard note.reachedTabBar, let firstItem else { return }
+            spotlight.show(firstItem, addons: repo.addons, after: .milliseconds(400))
+        }
         .onChange(of: firstItem?.key, initial: true) { _, _ in
             // Avant tout déplacement, l'écran montre déjà le premier titre.
             guard focus == nil, let firstItem else { return }
@@ -54,7 +51,8 @@ struct HomeView: View {
 
     private var info: some View {
         ZStack(alignment: .bottomLeading) {
-            if let item = spotlight.item { SpotlightInfo(item: item, detail: spotlight.detail) }
+            // Relu à chaque affichage : la position a pu changer pendant la lecture.
+            if let shown = spotlight.item { SpotlightInfo(item: item(for: shown.key) ?? shown, detail: spotlight.detail) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: Self.infoHeight, alignment: .bottomLeading)
@@ -114,22 +112,25 @@ struct HomeView: View {
     }
 
     private func resumeTile(_ item: LibraryItem) -> some View {
-        Button {
-            guard resuming == nil else { return }
-            resuming = item.id
-            Task { await playback.resume(item); resuming = nil }
-        } label: {
+        Button { resume(item) } label: {
             ResumeTile(item: item)
                 .overlay { if resuming == item.id { Color.ink.opacity(0.55).overlay(ProgressView()) } }
         }
         .buttonStyle(TileButtonStyle())
         .focused($focus, equals: "resume|\(item.id)")
+        .onPlayPauseCommand { resume(item) }
         .contextMenu {
             NavigationLink(value: Route.detail(item.asPreview())) { Label("Voir la fiche", systemImage: "info.circle") }
             Button(role: .destructive) {
                 Task { await library.removeFromContinueWatching(item.id) }
             } label: { Label("Retirer de « Reprendre »", systemImage: "xmark.circle") }
         }
+    }
+
+    private func resume(_ item: LibraryItem) {
+        guard resuming == nil else { return }
+        resuming = item.id
+        Task { await playback.resume(item); resuming = nil }
     }
 
     @ViewBuilder private func posters(_ section: HomeViewModel.CatalogSection) -> some View {
@@ -187,6 +188,20 @@ struct HomeView: View {
             }
         }
         return nil
+    }
+}
+
+private extension Notification {
+    /// Vrai si le focus vient d'arriver sur la barre d'onglets (et pas sur un
+    /// menu contextuel ou une autre page, qui le retirent aussi des rangées).
+    @MainActor var reachedTabBar: Bool {
+        let context = userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
+        var view = context?.nextFocusedView
+        while let current = view {
+            if current is UITabBar || String(describing: type(of: current)).contains("TabBar") { return true }
+            view = current.superview
+        }
+        return false
     }
 }
 

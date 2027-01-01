@@ -54,21 +54,25 @@ struct StremioAPIClient {
 
     // MARK: - Bibliothèque (datastore — pas de tag "type" dans le body)
 
-    func libraryGet(authKey: String) async throws -> [LibraryItem] {
+    /// Toute la bibliothèque, ou seulement les titres demandés.
+    func libraryGet(authKey: String, ids: [String]? = nil) async throws -> [LibraryItem] {
         struct Body: Encodable { let authKey: String; let collection: String; let ids: [String]; let all: Bool }
         return try await postEncodable(
             "datastoreGet",
-            body: Body(authKey: authKey, collection: "libraryItem", ids: [], all: true),
+            body: Body(authKey: authKey, collection: "libraryItem", ids: ids ?? [], all: ids == nil),
             as: [LibraryItem].self
         )
     }
 
-    func libraryPut(authKey: String, items: [LibraryItem]) async {
+    /// `true` si le serveur a accepté l'envoi.
+    func libraryPut(authKey: String, items: [LibraryItem]) async -> Bool {
         struct Body: Encodable { let authKey: String; let collection: String; let changes: [LibraryItem] }
-        _ = try? await postEncodableRaw(
+        struct Reply: Decodable { let result: JSONValue?; let error: APIErrorBody? }
+        guard let data = try? await postEncodableRaw(
             "datastorePut",
             body: Body(authKey: authKey, collection: "libraryItem", changes: items)
-        )
+        ), let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return false }
+        return reply.error == nil && reply.result != nil
     }
 
     // MARK: - Internals

@@ -56,11 +56,12 @@ final class SessionStore {
 
         // La bibliothèque part en même temps que les add-ons : « Reprendre » est
         // la première chose que l'on cherche en ouvrant l'app.
-        async let libraryReady: Void = library.refresh()
+        library.usesAccount = true
+        let libraryReady = Task { await library.refresh() }
         do {
             let addons = try await api.addonCollection(authKey: key)
             repository.setAccountAddons(addons)
-            await libraryReady
+            await libraryReady.value
             status = .loggedIn
         } catch let error as APIErrorBody where error.code == APIErrorBody.sessionMissing {
             // Le serveur ne connaît plus cette clé : il faut se reconnecter.
@@ -88,6 +89,8 @@ final class SessionStore {
     }
 
     func continueAsGuest() {
+        library.usesAccount = false
+        library.clear()
         status = .guest
     }
 
@@ -114,6 +117,7 @@ final class SessionStore {
 
     private func finishLogin(_ auth: AuthResponse) async {
         keychain.set(auth.authKey, for: authAccount)
+        library.usesAccount = true
         user = auth.user
         email = auth.user?.email
         UserDefaults.standard.set(email, forKey: emailKey)

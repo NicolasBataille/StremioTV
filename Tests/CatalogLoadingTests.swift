@@ -57,6 +57,27 @@ final class CatalogLoadingTests: XCTestCase {
         XCTAssertFalse(model.isLoading)
     }
 
+    /// Aller-retour rapide entre deux genres : la première réponse, en retard,
+    /// ne doit pas s'ajouter à celle qui compte.
+    func testLateAnswerOfTheSameGenreIsIgnored() async {
+        StubProtocol.pages = [
+            "/catalog/movie/top/genre=A.json": page(0..<5),
+            "/catalog/movie/top/genre=B.json": page(10..<12),
+        ]
+        let model = CatalogGridViewModel()
+        StubProtocol.delay = 0.1
+        defer { StubProtocol.delay = 0 }
+        var choices: [Task<Void, Never>] = []
+        for genre in ["A", "B", "A"] {
+            choices.append(Task { await model.open(base: base, type: "movie", catalogId: "top", genre: genre) })
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        for choice in choices { await choice.value }
+        XCTAssertEqual(model.metas.map(\.id), (0..<5).map { "tt\($0)" })
+        await model.loadMore()
+        XCTAssertEqual(StubProtocol.requested.last, "/catalog/movie/top/genre=A&skip=5.json")
+    }
+
     func testFailureCanBeRetried() async {
         let model = CatalogGridViewModel()
         await model.open(base: base, type: "movie", catalogId: "top")
@@ -72,6 +93,7 @@ final class CatalogLoadingTests: XCTestCase {
 private final class StubProtocol: URLProtocol {
     nonisolated(unsafe) static var pages: [String: String] = [:]
     nonisolated(unsafe) static var requested: [String] = []
+    nonisolated(unsafe) static var delay: TimeInterval = 0
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "addon.stub" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -81,6 +103,7 @@ private final class StubProtocol: URLProtocol {
         guard let url = request.url else { return }
         let path = url.path(percentEncoded: false)
         Self.requested.append(path)
+        if Self.delay > 0 { Thread.sleep(forTimeInterval: Self.delay) }
         let body = Self.pages[path]
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

@@ -54,7 +54,7 @@ struct ResumeTile: View {
             LinearGradient(colors: [.ink.opacity(0.95), .ink.opacity(0.25), .clear], startPoint: .bottom, endPoint: .top)
         }
         .overlay(alignment: .bottomLeading) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 TitleLogo(name: item.name, url: preview.logoURL, maxWidth: 240, maxHeight: 76, fontSize: 27)
                 HStack(spacing: 10) {
                     if let code = item.episodeCode { Text(code).fontWeight(.semibold).foregroundStyle(Color.textPrimary) }
@@ -63,7 +63,7 @@ struct ResumeTile: View {
                 .font(.system(size: 21, weight: .medium))
                 .foregroundStyle(Color.textSecondary)
                 .lineLimit(1)
-                if item.progress > 0 { ProgressLine(value: item.progress) }
+                if item.progress > 0.005 { ProgressLine(value: item.progress) }
             }
             .padding(18)
         }

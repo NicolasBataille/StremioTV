@@ -14,11 +14,16 @@ struct LibraryItem: Codable, Sendable, Identifiable {
     let ctime: String?      // _ctime (RFC3339)
     var mtime: String       // _mtime (RFC3339) — à bumper à chaque écriture
     var state: LibraryItemState
+    /// Champs que l'app ne lit pas (`behaviorHints`…), rendus tels quels au compte.
+    private var unknown: [String: JSONValue] = [:]
 
     enum CodingKeys: String, CodingKey {
         case id = "_id", name, type, poster, posterShape, removed, temp
         case ctime = "_ctime", mtime = "_mtime", state
     }
+    private static let knownKeys: Set<String> = [
+        "_id", "name", "type", "poster", "posterShape", "removed", "temp", "_ctime", "_mtime", "state",
+    ]
 
     // MARK: Dérivés
 
@@ -89,6 +94,75 @@ struct LibraryItem: Codable, Sendable, Identifiable {
         ctime = try? c.decode(String.self, forKey: .ctime)
         mtime = (try? c.decode(String.self, forKey: .mtime)) ?? ""
         state = (try? c.decode(LibraryItemState.self, forKey: .state)) ?? LibraryItemState()
+        unknown = JSONValue.fields(of: decoder, except: Self.knownKeys)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try unknown.encodeFields(to: encoder)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(type, forKey: .type)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encodeIfPresent(posterShape, forKey: .posterShape)
+        try c.encode(removed, forKey: .removed)
+        try c.encode(temp, forKey: .temp)
+        try c.encodeIfPresent(ctime, forKey: .ctime)
+        try c.encode(mtime, forKey: .mtime)
+        try c.encode(state, forKey: .state)
+    }
+}
+
+// MARK: - Règles de progression (`stremio-core`, `models/player.rs`)
+
+extension LibraryItem {
+    /// Part de la vidéo à avoir **regardée** pour qu'elle compte comme vue.
+    private static let watchedThreshold = 0.7
+    /// Deux positions successives plus éloignées viennent d'un saut, pas de la
+    /// lecture (le lecteur en envoie une toutes les 20 s).
+    private static let longestTick: UInt64 = 25_000
+
+    mutating func recordProgress(videoId: String?, offset: UInt64, duration: UInt64, videos: [MetaVideo], now: Date = Date()) {
+        state.lastWatched = DateParsing.nowString(now)
+        if let videoId, state.videoId != videoId {
+            state.videoId = videoId
+            state.overallTimeWatched += state.timeWatched
+            state.timeWatched = 0
+            state.flaggedWatched = 0
+        } else if offset > state.timeOffset, offset - state.timeOffset <= Self.longestTick {
+            state.timeWatched += offset - state.timeOffset
+            state.overallTimeWatched += offset - state.timeOffset
+        }
+        state.timeOffset = offset
+        if duration > 0 { state.duration = duration }
+
+        if state.flaggedWatched == 0, state.duration > 0,
+           Double(state.timeWatched) > Double(state.duration) * Self.watchedThreshold { markCurrentWatched(videos) }
+
+        if temp, state.timesWatched == 0 { removed = true }
+        if removed { temp = true }
+    }
+
+    /// Film : compté une fois. Série : l'épisode est coché dans `watched` ; si
+    /// c'est impossible, on ne touche à rien, pour laisser une autre app le faire.
+    private mutating func markCurrentWatched(_ videos: [MetaVideo]) {
+        if type == "series" {
+            guard let videoId = state.videoId,
+                  let field = WatchedField.marking(videoId, in: state.watched, videos: videos) else { return }
+            state.watched = field
+        }
+        state.flaggedWatched = 1
+        state.timesWatched += 1
+    }
+
+    /// Générique atteint : la reprise passe au suivant, ou le titre est terminé.
+    mutating func finish(next: MetaVideo?) {
+        guard let next else { state.timeOffset = 0; return }
+        state.videoId = next.id
+        state.overallTimeWatched += state.timeWatched
+        state.timeWatched = 0
+        state.flaggedWatched = 0
+        state.timeOffset = 1
     }
 }
 
@@ -105,12 +179,17 @@ struct LibraryItemState: Codable, Sendable {
     var videoId: String?             // épisode courant (ex: "tt123:1:5")
     var watched: String?
     var noNotif: Bool?
+    private var unknown: [String: JSONValue] = [:]
 
     enum CodingKeys: String, CodingKey {
         case lastWatched, timeWatched, timeOffset, overallTimeWatched
         case timesWatched, flaggedWatched, duration
         case videoId = "video_id", watched, noNotif
     }
+    private static let knownKeys: Set<String> = [
+        "lastWatched", "timeWatched", "timeOffset", "overallTimeWatched", "timesWatched", "flaggedWatched",
+        "duration", "video_id", "watched", "noNotif",
+    ]
 
     init(lastWatched: String? = nil, timeWatched: UInt64 = 0, timeOffset: UInt64 = 0,
          overallTimeWatched: UInt64 = 0, timesWatched: UInt32 = 0, flaggedWatched: UInt32 = 0,
@@ -139,6 +218,69 @@ struct LibraryItemState: Codable, Sendable {
         videoId = try? c.decode(String.self, forKey: .videoId)
         watched = try? c.decode(String.self, forKey: .watched)
         noNotif = try? c.decode(Bool.self, forKey: .noNotif)
+        unknown = JSONValue.fields(of: decoder, except: Self.knownKeys)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try unknown.encodeFields(to: encoder)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(lastWatched, forKey: .lastWatched)
+        try c.encode(timeWatched, forKey: .timeWatched)
+        try c.encode(timeOffset, forKey: .timeOffset)
+        try c.encode(overallTimeWatched, forKey: .overallTimeWatched)
+        try c.encode(timesWatched, forKey: .timesWatched)
+        try c.encode(flaggedWatched, forKey: .flaggedWatched)
+        try c.encode(duration, forKey: .duration)
+        try c.encodeIfPresent(videoId, forKey: .videoId)
+        try c.encodeIfPresent(watched, forKey: .watched)
+        try c.encodeIfPresent(noNotif, forKey: .noNotif)
+    }
+}
+
+/// Valeur JSON quelconque, gardée intacte entre lecture et réécriture.
+enum JSONValue: Codable, Sendable, Equatable {
+    case null, bool(Bool), integer(Int64), number(Double), string(String), array([JSONValue]), object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let value = try? c.decode(Bool.self) { self = .bool(value) }
+        else if let value = try? c.decode(Int64.self) { self = .integer(value) }
+        else if let value = try? c.decode(Double.self) { self = .number(value) }
+        else if let value = try? c.decode(String.self) { self = .string(value) }
+        else if let value = try? c.decode([JSONValue].self) { self = .array(value) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let value): try c.encode(value)
+        case .integer(let value): try c.encode(value)
+        case .number(let value): try c.encode(value)
+        case .string(let value): try c.encode(value)
+        case .array(let value): try c.encode(value)
+        case .object(let value): try c.encode(value)
+        }
+    }
+
+    static func fields(of decoder: Decoder, except known: Set<String>) -> [String: JSONValue] {
+        guard let c = try? decoder.container(keyedBy: AnyKey.self) else { return [:] }
+        var fields: [String: JSONValue] = [:]
+        for key in c.allKeys where !known.contains(key.stringValue) {
+            fields[key.stringValue] = try? c.decode(JSONValue.self, forKey: key)
+        }
+        return fields
+    }
+}
+
+private extension Dictionary where Key == String, Value == JSONValue {
+    func encodeFields(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyKey.self)
+        for (key, value) in self {
+            if let key = AnyKey(stringValue: key) { try c.encode(value, forKey: key) }
+        }
     }
 }
 

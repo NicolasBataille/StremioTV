@@ -42,6 +42,8 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     private(set) var hasRenderedFirstFrame = false
     private var didApplyPrefs = false
     private var lastReportedMs: UInt64 = 0
+    /// Dernière position réelle : en fin de média, VLC remet la sienne à zéro.
+    private var lastKnownMs: UInt64 = 0
 
     /// Cible d'un saut en attente : plusieurs appuis rapprochés s'additionnent,
     /// puis un seul déplacement part vers le réseau.
@@ -147,6 +149,7 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         hasRenderedFirstFrame = false
         didApplyPrefs = false
         lastReportedMs = 0
+        lastKnownMs = 0
         pendingSeekMs = nil
         isSeekSettling = false
         seekWork?.cancel()
@@ -183,6 +186,7 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         pendingSeekMs = target
         isSeekSettling = true
         seekWork?.cancel()
+        lastKnownMs = target
         onTimeUpdate(currentMs: target, durationMs: durationMs, position: ratio(of: target))
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isShutDown else { return }
@@ -404,8 +408,16 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             spinner.stopAnimating(); events.onFailed()
         case .ended:
             spinner.stopAnimating()
-            // Un flux qui s'achève sans avoir montré d'image a échoué.
-            if hasRenderedFirstFrame { reportEnd(); events.onEnded() } else { events.onFailed() }
+            if !hasRenderedFirstFrame {
+                events.onFailed()           // rien montré : la source a échoué
+            } else if wasCutShort {
+                // VLC annonce aussi la « fin » quand le réseau lâche : la
+                // position est gardée, et la lecture reprend ailleurs.
+                events.onProgress(currentRequest.videoId, lastKnownMs, durationMs)
+                events.onFailed()
+            } else {
+                reportEnd(); events.onEnded()
+            }
         case .stopped:
             spinner.stopAnimating()
         default:
@@ -421,11 +433,16 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         }
         onBufferingChanged(isBuffering: false)
         if pendingSeekMs != nil, !isSeekSettling { pendingSeekMs = nil }
+        if positionMs > 0 { lastKnownMs = positionMs }
         onTimeUpdate(currentMs: positionMs, durationMs: durationMs, position: ratio(of: positionMs))
         if abs(Int64(positionMs) - Int64(lastReportedMs)) > 20_000 { reportProgress() }
     }
 
-    /// En fin de média, VLC remet sa position à zéro : on enregistre la durée.
+    private var wasCutShort: Bool {
+        durationMs > 0 && Double(lastKnownMs) < Double(durationMs) * SeriesGuide.creditsThreshold
+    }
+
+    /// La dernière position date d'un peu avant la fin : on enregistre la durée.
     private func reportEnd() {
         let end = durationMs > 0 ? durationMs : lastReportedMs
         guard end > 0 else { return }

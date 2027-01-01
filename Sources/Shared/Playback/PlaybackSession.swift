@@ -67,6 +67,10 @@ final class PlaybackSession: Identifiable {
     @ObservationIgnored private var resumeMs: UInt64
     @ObservationIgnored private var subtitleWork: Task<Void, Never>?
     @ObservationIgnored private var failedIds = Set<String>()
+    /// Sources déjà relancées une fois après une coupure en cours de lecture.
+    @ObservationIgnored private var retriedIds = Set<String>()
+    @ObservationIgnored private var hasPlayedCurrent = false
+    @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var requestedStream: StreamItem?
 
@@ -105,7 +109,11 @@ final class PlaybackSession: Identifiable {
     }
 
     /// Cherche même si le titre est annoncé pour plus tard.
-    func searchAnyway() { search(ignoringRelease: true) }
+    func searchAnyway() {
+        failedIds = []
+        retriedIds = []
+        search(ignoringRelease: true)
+    }
 
     func play(_ ranked: RankedStream) {
         failedIds.remove(ranked.id)
@@ -117,7 +125,7 @@ final class PlaybackSession: Identifiable {
         video = episode
         resumeMs = guide.target?.video.id == episode.id ? guide.target?.resumeMs ?? 0 : 0
         requestedStream = nil
-        candidates = []; subtitles = []; failedIds = []; lastOffset = nil; current = nil; request = nil
+        candidates = []; subtitles = []; failedIds = []; retriedIds = []; lastOffset = nil; reachedCredits = false; current = nil; request = nil
         search()
     }
 
@@ -128,6 +136,7 @@ final class PlaybackSession: Identifiable {
     func close() {
         work?.cancel()
         subtitleWork?.cancel()
+        isClosed = true
         recordFinish()
     }
 
@@ -141,21 +150,36 @@ final class PlaybackSession: Identifiable {
     }
 
     @ObservationIgnored private var lastOffset: UInt64?
+    /// Générique atteint à la dernière position connue.
+    @ObservationIgnored private var reachedCredits = false
 
     func playerDidProgress(videoId: String, offset: UInt64, duration: UInt64) {
-        guard videoId == self.videoId else { return }
+        // Le lecteur signale encore sa position en disparaissant, donc après la
+        // fermeture : utile en cours de film (au plus près de l'arrêt), mais un
+        // titre déjà terminé reviendrait dans « Reprendre ».
+        guard videoId == self.videoId, !(isClosed && reachedCredits) else { return }
         lastOffset = offset
+        reachedCredits = duration > 0 && Double(offset) >= Double(duration) * SeriesGuide.creditsThreshold
+        hasPlayedCurrent = true
         notice = nil
         Task {
             await library.recordProgress(
                 metaId: meta.id, type: type, name: title, poster: meta.poster,
-                videoId: videoId, timeOffsetMs: offset, durationMs: duration
+                videoId: videoId, timeOffsetMs: offset, durationMs: duration, videos: meta.videos ?? []
             )
         }
+        if isClosed { recordFinish() }
     }
 
     /// La source a échoué : la suivante prend le relais, à la même position.
+    /// Coupée en pleine lecture, la même a droit à un second essai.
     func playerDidFail() {
+        guard !isClosed else { return }
+        if let current, hasPlayedCurrent, retriedIds.insert(current.id).inserted {
+            notice = "La lecture s’est interrompue. Reprise…"
+            launch(current, at: lastOffset ?? resumeMs)
+            return
+        }
         if let current { failedIds.insert(current.id) }
         guard failedIds.count < Self.maxAttempts,
               let next = candidates.first(where: { !failedIds.contains($0.id) && $0.info.isCached != false })
@@ -188,7 +212,7 @@ final class PlaybackSession: Identifiable {
 
         if let requestedStream {
             // Source choisie à la main : on la lance, les autres servent de repli.
-            launch(RankedStream(stream: requestedStream, info: StreamInfo(requestedStream)), at: resumeMs)
+            launch(RankedStream(stream: requestedStream, info: StreamInfo(requestedStream)), at: lastOffset ?? resumeMs)
         }
 
         guard resolver.hasStreamProvider || requestedStream != nil else {
@@ -216,7 +240,7 @@ final class PlaybackSession: Identifiable {
         }
         deadline?.cancel()
         if Task.isCancelled { return }
-        if request == nil {
+        if request == nil, phase == .searching {
             if candidates.isEmpty {
                 phase = .failed(sawTorrent ? .onlyTorrents : .noSource)
             } else {
@@ -226,8 +250,9 @@ final class PlaybackSession: Identifiable {
     }
 
     private func launchBest() {
-        guard request == nil, let best = candidates.first else { return }
-        launch(best, at: resumeMs)
+        guard request == nil, phase == .searching,
+              let best = candidates.first(where: { !failedIds.contains($0.id) }) ?? candidates.first else { return }
+        launch(best, at: lastOffset ?? resumeMs)
     }
 
     private func loadSubtitles(with resolver: StreamResolver) {
@@ -242,6 +267,7 @@ final class PlaybackSession: Identifiable {
     private func launch(_ ranked: RankedStream, at offset: UInt64) {
         guard let url = ranked.stream.playableURL else { return }
         current = ranked
+        hasPlayedCurrent = false
         preferences.setSourceFamily(ranked.stream.behaviorHints?.bingeGroup, for: meta.id)
         request = PlaybackRequest(
             url: url, metaId: meta.id, type: type, name: title, poster: meta.poster,
@@ -290,7 +316,8 @@ final class PlaybackCenter {
                 break
             }
         }
-        guard !Task.isCancelled else { return }
+        // Une autre lecture a pu être lancée pendant ce chargement.
+        guard !Task.isCancelled, session == nil else { return }
         if item.type == "series" {
             guard let target = SeriesGuide(videos: meta.videos ?? [], state: item.state).target else { return }
             play(meta, video: target.video, resumeMs: target.resumeMs)

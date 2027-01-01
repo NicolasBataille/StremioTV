@@ -20,7 +20,7 @@ struct SeriesGuide {
         self.now = now
         var seen = Set<Int>()
         seasons = self.videos.compactMap(\.season).filter { seen.insert($0).inserted }
-        watched = WatchedField.watchedIds(field: state?.watched, orderedIds: self.videos.map(\.id))
+        watched = WatchedField.watchedIds(field: state?.watched, orderedIds: WatchedField.order(videos))
     }
 
     /// Saisons dans l'ordre, épisodes spéciaux (saison 0) en dernier.
@@ -115,34 +115,79 @@ struct SeriesGuide {
     var initialSeason: Int { target?.video.season ?? seasons.first ?? 1 }
 }
 
-/// Champ `watched` du compte : `{dernier épisode vu}:{rang}:{base64(zlib(bits))}`.
-/// Un bit par épisode, dans l'ordre de `SeriesGuide.ordered`. Lecture seule.
+/// Champ `watched` du compte : `{dernier épisode vu}:{rang}:{base64(zlib(bits))}`,
+/// un bit par épisode (`stremio-watched-bitfield`).
 enum WatchedField {
+    /// Ordre des bits : par saison, **hors-série en premier** (à la différence de
+    /// l'ordre d'affichage), puis épisode, puis date.
+    static func order(_ videos: [MetaVideo]) -> [String] {
+        func rank(_ video: MetaVideo) -> (Int, Int, Double) {
+            (video.season ?? .min, video.episode ?? .min, video.releaseDate?.timeIntervalSince1970 ?? -.infinity)
+        }
+        return videos.enumerated().sorted {
+            let a = rank($0.element), b = rank($1.element)
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map(\.element.id)
+    }
+
     static func watchedIds(field: String?, orderedIds: [String]) -> Set<String> {
-        guard let field else { return [] }
+        guard let field, let bits = bits(of: field, orderedIds: orderedIds) else { return [] }
+        return Set(zip(orderedIds, bits).filter(\.1).map(\.0))
+    }
+
+    /// Le champ avec cet épisode coché. `nil` si c'est impossible sans risquer
+    /// d'effacer les autres (épisode inconnu, champ illisible).
+    static func marking(_ id: String, in field: String?, videos: [MetaVideo]) -> String? {
+        let ids = order(videos)
+        guard let index = ids.firstIndex(of: id) else { return nil }
+        var bits = [Bool](repeating: false, count: ids.count)
+        // « undefined » : champ écrit avant que la liste des épisodes soit connue.
+        if let field, !field.isEmpty, !field.hasPrefix("undefined:") {
+            guard let known = self.bits(of: field, orderedIds: ids) else { return nil }
+            bits = known
+        }
+        bits[index] = true
+        let last = bits.lastIndex(of: true) ?? index
+        var bytes = [UInt8](repeating: 0, count: (bits.count + 7) / 8)
+        for (position, isSet) in bits.enumerated() where isSet { bytes[position / 8] |= 1 << UInt8(position % 8) }
+        guard let data = deflate(bytes) else { return nil }
+        return "\(ids[last]):\(last + 1):\(data.base64EncodedString())"
+    }
+
+    private static func bits(of field: String, orderedIds: [String]) -> [Bool]? {
         var parts = field.components(separatedBy: ":")
         guard parts.count >= 3,
               let compressed = Data(base64Encoded: parts.removeLast()),
               let anchorLength = Int(parts.removeLast()),
               let anchorIndex = orderedIds.firstIndex(of: parts.joined(separator: ":")),
-              let bytes = inflate(compressed) else { return [] }
+              let bytes = inflate(compressed) else { return nil }
         // Des épisodes ont pu être ajoutés avant l'ancre depuis l'enregistrement.
         let offset = anchorLength - anchorIndex - 1
-        var ids = Set<String>()
-        for (index, id) in orderedIds.enumerated() {
+        return orderedIds.indices.map { index in
             let bit = index + offset
-            guard bit >= 0, bit / 8 < bytes.count else { continue }
-            if (bytes[bit / 8] >> UInt8(bit % 8)) & 1 == 1 { ids.insert(id) }
+            guard bit >= 0, bit / 8 < bytes.count else { return false }
+            return (bytes[bit / 8] >> UInt8(bit % 8)) & 1 == 1
         }
-        return ids
     }
 
-    /// `COMPRESSION_ZLIB` attend du deflate brut : on retire l'en-tête zlib (2 octets).
+    /// `COMPRESSION_ZLIB` lit et écrit du deflate brut : l'en-tête zlib
+    /// (2 octets) et la somme de contrôle sont à notre charge.
     private static func inflate(_ data: Data) -> [UInt8]? {
         guard data.count > 2 else { return nil }
         let source = [UInt8](data.dropFirst(2))
         var output = [UInt8](repeating: 0, count: 16_384)
         let written = compression_decode_buffer(&output, output.count, source, source.count, nil, COMPRESSION_ZLIB)
         return written > 0 ? Array(output.prefix(written)) : nil
+    }
+
+    private static func deflate(_ bytes: [UInt8]) -> Data? {
+        var output = [UInt8](repeating: 0, count: bytes.count + 1024)
+        let written = compression_encode_buffer(&output, output.count, bytes, bytes.count, nil, COMPRESSION_ZLIB)
+        guard written > 0 else { return nil }
+        var a: UInt32 = 1, b: UInt32 = 0       // Adler-32
+        for byte in bytes { a = (a + UInt32(byte)) % 65_521; b = (b + a) % 65_521 }
+        let checksum = (b << 16) | a
+        return Data([0x78, 0x9C]) + output.prefix(written)
+            + [UInt8(checksum >> 24), UInt8(checksum >> 16 & 0xFF), UInt8(checksum >> 8 & 0xFF), UInt8(checksum & 0xFF)]
     }
 }

@@ -36,6 +36,7 @@ struct DetailView: View {
         .ignoresSafeArea()
         .background { backdrop }
         .defaultFocus($focus, .play)
+        .onPlayPauseCommand { start(guide, resume: true) }
         .onChange(of: focus) { _, field in
             guard let field else { return }
             withAnimation(.easeInOut(duration: 0.35)) { episodesInView = field != .play }
@@ -251,6 +252,7 @@ struct DetailView: View {
                         }
                         .buttonStyle(EpisodeTileStyle(video: video, state: guide.state(of: video)))
                         .focused($focus, equals: .episode(video.id))
+                        .onPlayPauseCommand { playback.play(detail, video: video, resumeMs: resume(video, guide)) }
                         .id(video.id)
                         .contextMenu {
                             NavigationLink(value: Route.sources(.init(meta: detail, video: video, resumeMs: resume(video, guide)))) {
