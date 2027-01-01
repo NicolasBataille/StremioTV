@@ -18,7 +18,7 @@ final class SessionStore {
     private(set) var errorMessage: String?
 
     let repository = AddonRepository()
-    let library = LibraryStore()
+    let library = LibraryStore(unsent: UnsentChanges(defaults: .standard))
 
     private let api = StremioAPIClient()
     private let keychain = KeychainStore()
@@ -88,14 +88,22 @@ final class SessionStore {
         }
     }
 
+    /// Connexion par code : la clé est déjà valable, il reste à savoir à qui elle est.
+    func login(linkedKey key: String) async {
+        status = .working
+        errorMessage = nil
+        await finishLogin((try? await api.loginWithToken(key)) ?? AuthResponse(authKey: key, user: nil))
+    }
+
     func continueAsGuest() {
         library.usesAccount = false
-        library.clear()
+        library.clear(keepingUnsent: true)
         status = .guest
     }
 
     func logout() async {
         if let key = keychain.get(authAccount) {
+            await library.sendBeforeLeaving()
             await api.logout(authKey: key)
         }
         keychain.delete(authAccount)
@@ -116,7 +124,10 @@ final class SessionStore {
     }
 
     private func finishLogin(_ auth: AuthResponse) async {
-        library.clear()      // rien d'un compte précédent ne doit passer dans celui-ci
+        // Rien d'un compte précédent ne doit passer dans celui-ci. Même compte
+        // (session expirée) : ce qui attendait d'être envoyé l'est toujours.
+        let isSameAccount = auth.user?.email != nil && auth.user?.email == UserDefaults.standard.string(forKey: emailKey)
+        library.clear(keepingUnsent: isSameAccount)
         keychain.set(auth.authKey, for: authAccount)
         library.usesAccount = true
         user = auth.user

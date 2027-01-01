@@ -122,13 +122,16 @@ enum WatchedField {
     /// Ordre des bits : par saison, **hors-série en premier** (à la différence de
     /// l'ordre d'affichage), puis épisode, puis date.
     static func order(_ videos: [MetaVideo]) -> [String] {
-        func rank(_ video: MetaVideo) -> (Int, Int, Double) {
-            (video.season ?? .min, video.episode ?? .min, video.releaseDate?.timeIntervalSince1970 ?? -.infinity)
+        typealias Rank = (Int, Int, Double, Int)
+        // Rangs calculés une fois : lire une date à chaque comparaison se sentirait
+        // sur une série de mille épisodes. Le rang d'origine départage les ex æquo.
+        var ranked: [(id: String, rank: Rank)] = []
+        for (offset, video) in videos.enumerated() {
+            let date = video.releaseDate?.timeIntervalSince1970 ?? -.infinity
+            ranked.append((video.id, (video.season ?? .min, video.episode ?? .min, date, offset)))
         }
-        return videos.enumerated().sorted {
-            let a = rank($0.element), b = rank($1.element)
-            return a == b ? $0.offset < $1.offset : a < b
-        }.map(\.element.id)
+        ranked.sort { $0.rank < $1.rank }
+        return ranked.map(\.id)
     }
 
     static func watchedIds(field: String?, orderedIds: [String]) -> Set<String> {
@@ -139,7 +142,10 @@ enum WatchedField {
     /// Le champ avec cet épisode coché. `nil` si c'est impossible sans risquer
     /// d'effacer les autres (épisode inconnu, champ illisible).
     static func marking(_ id: String, in field: String?, videos: [MetaVideo]) -> String? {
-        let ids = order(videos)
+        marking(id, in: field, orderedIds: order(videos))
+    }
+
+    static func marking(_ id: String, in field: String?, orderedIds ids: [String]) -> String? {
         guard let index = ids.firstIndex(of: id) else { return nil }
         var bits = [Bool](repeating: false, count: ids.count)
         // « undefined » : champ écrit avant que la liste des épisodes soit connue.

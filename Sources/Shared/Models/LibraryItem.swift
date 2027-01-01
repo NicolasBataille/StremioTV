@@ -126,34 +126,32 @@ struct LibraryItem: Codable, Sendable, Identifiable {
 extension LibraryItem {
     /// Part de la vidéo à avoir **regardée** pour qu'elle compte comme vue.
     private static let watchedThreshold = 0.7
-    /// Deux positions successives plus éloignées viennent d'un saut, pas de la
-    /// lecture (le lecteur en envoie une toutes les 20 s).
-    private static let longestTick: UInt64 = 25_000
 
-    /// `keepingPlace` : position du compte inconnue au lancement. Une lecture en
+    /// `keepsPlace` : position du compte inconnue au lancement. Une lecture en
     /// cours plus avancée, ou sur un autre épisode, n'est alors pas remplacée
     /// (renvoie `false`).
-    mutating func recordProgress(videoId: String?, offset: UInt64, duration: UInt64, videos: [MetaVideo],
-                                 keepingPlace: Bool = false, now: Date = Date()) -> Bool {
-        let isNewVideo = videoId != nil && state.videoId != videoId
-        if keepingPlace, state.timeOffset > 1, isNewVideo || state.timeOffset > offset { return false }
+    mutating func recordProgress(_ viewing: LibraryChange.Viewing, now: Date = Date()) -> Bool {
+        let isNewVideo = viewing.videoId != nil && state.videoId != viewing.videoId
+        if viewing.keepsPlace, state.timeOffset > 1, isNewVideo || state.timeOffset > viewing.offsetMs { return false }
 
         state.lastWatched = DateParsing.nowString(now)
+        var watched = viewing.watchedMs
         if isNewVideo {
-            state.videoId = videoId
+            state.videoId = viewing.videoId
             state.overallTimeWatched += state.timeWatched
             state.timeWatched = 0
             state.flaggedWatched = 0
-            state.duration = duration
-        } else if offset > state.timeOffset, offset - state.timeOffset <= Self.longestTick {
-            state.timeWatched += offset - state.timeOffset
-            state.overallTimeWatched += offset - state.timeOffset
+            state.duration = viewing.durationMs
+        } else {
+            watched += LibraryChange.Viewing.elapsed(from: state.timeOffset, to: viewing.startMs)
         }
-        state.timeOffset = offset
-        if duration > 0 { state.duration = duration }
+        state.timeWatched += watched
+        if !isNewVideo { state.overallTimeWatched += watched }
+        state.timeOffset = viewing.offsetMs
+        if viewing.durationMs > 0 { state.duration = viewing.durationMs }
 
         if state.flaggedWatched == 0, state.duration > 0,
-           Double(state.timeWatched) > Double(state.duration) * Self.watchedThreshold { markCurrentWatched(videos) }
+           Double(state.timeWatched) > Double(state.duration) * Self.watchedThreshold { markCurrentWatched(viewing.episodes) }
 
         if temp, state.timesWatched == 0 { removed = true }
         if removed { temp = true }
@@ -162,10 +160,10 @@ extension LibraryItem {
 
     /// Film : compté une fois. Série : l'épisode est coché dans `watched` ; si
     /// c'est impossible, on ne touche à rien, pour laisser une autre app le faire.
-    private mutating func markCurrentWatched(_ videos: [MetaVideo]) {
+    private mutating func markCurrentWatched(_ episodes: [String]) {
         if type == "series" {
             guard let videoId = state.videoId,
-                  let field = WatchedField.marking(videoId, in: state.watched, videos: videos) else { return }
+                  let field = WatchedField.marking(videoId, in: state.watched, orderedIds: episodes) else { return }
             state.watched = field
         }
         state.flaggedWatched = 1
@@ -173,9 +171,9 @@ extension LibraryItem {
     }
 
     /// Générique atteint : la reprise passe au suivant, ou le titre est terminé.
-    mutating func finish(next: MetaVideo?) {
-        guard let next else { state.timeOffset = 0; return }
-        state.videoId = next.id
+    mutating func finish(nextId: String?) {
+        guard let nextId else { state.timeOffset = 0; return }
+        state.videoId = nextId
         state.overallTimeWatched += state.timeWatched
         state.timeWatched = 0
         state.flaggedWatched = 0

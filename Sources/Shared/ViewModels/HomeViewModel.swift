@@ -161,7 +161,7 @@ final class HomeViewModel {
                   videos.contains(where: { $0.id == current }) else { return item }
             guard let next = SeriesGuide(videos: videos, state: nil).nextReleased(after: current) else { return nil }
             var advanced = item
-            advanced.finish(next: next)
+            advanced.finish(nextId: next.id)
             return advanced
         }
     }

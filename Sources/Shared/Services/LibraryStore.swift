@@ -7,7 +7,8 @@ import Observation
 /// Le compte est partagé avec les autres apps Stremio, et un envoi remplace tout
 /// l'élément. Règle : **on ne réécrit jamais une copie ancienne ou inventée**.
 /// Chaque changement est rejoué sur la version du serveur, relue juste avant ; si
-/// elle est illisible, rien n'est envoyé.
+/// elle est illisible, rien n'est envoyé. Ce qui n'a pas pu partir attend dans
+/// `UnsentChanges` et repart dès que le compte répond.
 @Observable
 @MainActor
 final class LibraryStore {
@@ -23,6 +24,7 @@ final class LibraryStore {
 
     @ObservationIgnored private let api: StremioAPIClient
     @ObservationIgnored private let readAuthKey: () -> String?
+    @ObservationIgnored private let unsent: UnsentChanges
     private var authKey: String? { usesAccount ? readAuthKey() : nil }
 
     /// Dernières versions acceptées par le compte : une réponse plus ancienne
@@ -35,8 +37,10 @@ final class LibraryStore {
     @ObservationIgnored private var retry: Task<Void, Never>?
 
     init(api: StremioAPIClient = StremioAPIClient(),
-         authKey: @escaping () -> String? = { KeychainStore().get("authKey") }) {
+         authKey: @escaping () -> String? = { KeychainStore().get("authKey") },
+         unsent: UnsentChanges? = nil) {
         self.api = api
+        self.unsent = unsent ?? UnsentChanges()
         self.readAuthKey = authKey
     }
 
@@ -65,7 +69,12 @@ final class LibraryStore {
     func isRead(_ metaId: String) -> Bool { lastRefresh != nil || confirmed[metaId] != nil }
 
     func refresh() async {
-        if await !load() { retryLater() }
+        guard await load() else {
+            showUnsent()
+            retryLater()
+            return
+        }
+        await sendUnsent()
     }
 
     private func load() async -> Bool {
@@ -81,21 +90,75 @@ final class LibraryStore {
         // Créés ici pendant la demande : la réponse ne les connaît pas encore.
         let created = confirmed.values.filter { !received.contains($0.id) && $0.mtimeDate > asked }
         let latest = (found.map(newest) + created).filter { pending[$0.id] == nil }
-        items = latest + items.filter { pending[$0.id] != nil }
         for item in latest { confirmed[item.id] = item }
+        items = latest.map { merged($0, unsent.changes(for: $0.id)) ?? $0 } + items.filter { pending[$0.id] != nil }
+        showUnsent()
         return true
     }
 
-    /// Sortie de veille : le réseau arrive souvent quelques secondes après l'app.
+    // MARK: Changements en attente
+
+    /// Ce qui a été regardé sans réseau reste visible, même après un redémarrage.
+    private func showUnsent() {
+        guard authKey != nil else { return }
+        for id in unsent.titles where item(for: id) == nil {
+            if let item = merged(nil, unsent.changes(for: id)) { upsert(item) }
+        }
+    }
+
+    private func sendUnsent() async {
+        guard authKey != nil else { return }
+        for id in unsent.titles where pending[id] == nil {
+            guard let last = unsent.changes(for: id).last else { continue }
+            await send(id, upTo: last.id, isLive: false)
+        }
+        if !unsent.isEmpty { retryLater() }
+    }
+
+    /// Avant une déconnexion, qui efface le journal. Sans réseau, on n'attend pas.
+    func sendBeforeLeaving() async {
+        guard !unsent.isEmpty else { return }
+        let sending = Task { await sendUnsent() }
+        let limit = Task { try? await Task.sleep(for: .seconds(5)); sending.cancel() }
+        await sending.value
+        limit.cancel()
+    }
+
+    /// Le réseau revient souvent quelques secondes après l'app (sortie de veille),
+    /// ou bien plus tard (avion) : on insiste d'abord, puis une fois par minute
+    /// tant qu'il reste quelque chose à envoyer.
     private func retryLater() {
-        retry?.cancel()
+        guard retry == nil, authKey != nil else { return }
         retry = Task { [weak self] in
-            for delay in [3, 10, 30] {
+            var delays = [3, 10, 30]
+            while true {
+                let delay = delays.isEmpty ? 60 : delays.removeFirst()
                 try? await Task.sleep(for: .seconds(delay))
-                guard !Task.isCancelled, let self, self.lastRefresh == nil else { return }
-                if await self.load() { return }
+                guard !Task.isCancelled, let self else { return }
+                let hasRead = await self.lastRefresh == nil ? self.load() : true
+                if hasRead { await self.sendUnsent() }
+                guard !Task.isCancelled else { return }
+                if self.unsent.isEmpty, hasRead || delays.isEmpty { self.retry = nil; return }
             }
         }
+    }
+
+    /// Le titre avec les changements en attente, `nil` s'il n'y a rien à changer.
+    /// Le dernier, s'il vient d'être fait (`isLive`), s'applique tel quel.
+    private func merged(_ found: LibraryItem?, _ changes: [LibraryChange], isLive: Bool = false) -> LibraryItem? {
+        guard var item = found ?? changes.lazy.compactMap(\.template).first else { return nil }
+        let accountDate = found?.mtimeDate ?? .distantPast
+        var hasChanged = false
+        for (index, change) in changes.enumerated() {
+            if isLive, index == changes.count - 1 {
+                guard item.apply(change.action) else { continue }
+                item.mtime = DateParsing.nowString()
+                hasChanged = true
+            } else if item.replay(change, accountDate: accountDate) {
+                hasChanged = true
+            }
+        }
+        return hasChanged ? item : nil
     }
 
     /// Relit un titre si la bibliothèque n'a pas pu l'être (ouverture d'une fiche).
@@ -116,12 +179,19 @@ final class LibraryStore {
     /// Retour dans l'app : on a pu regarder la suite sur un autre appareil.
     func refreshIfStale(after delay: TimeInterval = 60) async {
         guard authKey != nil, !isLoading else { return }
-        if let lastRefresh, Date().timeIntervalSince(lastRefresh) < delay { return }
-        await refresh()
+        if let lastRefresh, Date().timeIntervalSince(lastRefresh) < delay {
+            await sendUnsent()
+        } else {
+            await refresh()
+        }
     }
 
-    func clear() {
+    /// `keepingUnsent` : on reste sur le même compte (session expirée, passage
+    /// par le mode invité).
+    func clear(keepingUnsent: Bool = false) {
         retry?.cancel()
+        retry = nil
+        if !keepingUnsent { unsent.removeAll() }
         items = []
         confirmed = [:]
         lastRefresh = nil
@@ -132,12 +202,8 @@ final class LibraryStore {
 
     /// Ajoute / retire de la bibliothèque sauvegardée.
     func setSaved(metaId: String, type: String, name: String, poster: String?, saved: Bool) async {
-        let new = LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
-        await change(metaId, orCreate: new) { item in
-            item.removed = !saved
-            item.temp = false
-            return true
-        }
+        await change(metaId, type: type, name: name, poster: poster,
+                     .saved(saved, was: isRead(metaId) ? isSaved(metaId) : nil))
     }
 
     /// Enregistre la progression, selon les règles de Stremio (`TimeChanged` de
@@ -148,69 +214,74 @@ final class LibraryStore {
         videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64, videos: [MetaVideo] = [],
         keepingPlace: Bool = false
     ) async {
-        let new = LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
-        await change(metaId, orCreate: new) { item in
-            item.recordProgress(videoId: videoId, offset: timeOffsetMs, duration: durationMs, videos: videos,
-                                keepingPlace: keepingPlace)
-        }
+        await change(metaId, type: type, name: name, poster: poster, .progress(.init(
+            videoId: videoId, startMs: timeOffsetMs, offsetMs: timeOffsetMs, durationMs: durationMs,
+            keepsPlace: keepingPlace, episodes: type == "series" ? WatchedField.order(videos) : []
+        )))
     }
 
     /// Fin de lecture, selon la règle de Stremio : au-delà de 90 %, la reprise
     /// passe à l'épisode suivant déjà sorti, ou le titre quitte « Reprendre ».
     func finishPlayback(metaId: String, videoId: String, next: MetaVideo?) async {
-        await change(metaId, orCreate: nil) { item in
-            // Durée prise telle quelle : le lecteur a déjà écarté les clips d'erreur.
-            guard item.state.videoId == videoId, item.state.duration > 0,
-                  Double(item.state.timeOffset) >= Double(item.state.duration) * SeriesGuide.creditsThreshold
-            else { return false }
-            item.finish(next: next)
-            return true
-        }
+        await change(metaId, .finished(videoId: videoId, nextId: next?.id))
     }
 
     /// Retire un titre de « Reprendre » sans toucher à la bibliothèque.
     func removeFromContinueWatching(_ metaId: String) async {
-        await change(metaId, orCreate: nil) { item in
-            item.state.timeOffset = 0
-            return true
-        }
+        await change(metaId, .leftContinueWatching)
     }
 
-    /// Applique `edit` tout de suite à l'écran, puis au compte. Les envois se
-    /// suivent un par un : progression et fin d'épisode ne se croisent pas.
-    /// `edit` renvoie `false` s'il n'y a finalement rien à changer.
-    private func change(_ id: String, orCreate new: LibraryItem?, _ edit: @escaping (inout LibraryItem) -> Bool) async {
-        guard let key = authKey else { return }
-        if var shown = item(for: id) ?? new, edit(&shown) {
+    /// Applique le changement tout de suite à l'écran, le note, puis l'envoie.
+    private func change(_ id: String, type: String = "", name: String = "", poster: String? = nil,
+                        _ action: LibraryChange.Action) async {
+        guard authKey != nil else { return }
+        let number = unsent.add(metaId: id, type: type, name: name, poster: poster, action)
+        unsent.beginSending([number])
+        if var shown = item(for: id) ?? unsent.changes(for: id).last?.template, shown.apply(action) {
             shown.mtime = DateParsing.nowString()
             upsert(shown)
         }
+        await send(id, upTo: number, isLive: true)
+    }
+
+    /// Les envois se suivent un par un : progression et fin d'épisode ne se
+    /// croisent pas.
+    private func send(_ id: String, upTo number: Int, isLive: Bool) async {
+        guard let key = authKey else { return }
         pending[id, default: 0] += 1
         let previous = lastWrite
         let task = Task {
             await previous?.value
-            await write(id, orCreate: new, key: key, edit)
+            await write(id, upTo: number, isLive: isLive, key: key)
         }
         lastWrite = task
         await task.value
     }
 
-    private func write(_ id: String, orCreate new: LibraryItem?, key: String, _ edit: (inout LibraryItem) -> Bool) async {
+    private func write(_ id: String, upTo number: Int, isLive: Bool, key: String) async {
+        let changes = unsent.changes(for: id, upTo: number)
+        unsent.beginSending(changes.map(\.id))
+        var isSettled = false
         defer {
+            unsent.endSending(changes, accepted: isSettled)
             let left = (pending[id] ?? 1) - 1
             pending[id] = left > 0 ? left : nil
+            if !isSettled { retryLater() }
         }
+        guard authKey == key, !changes.isEmpty else { isSettled = authKey == key; return }
         let found: LibraryItem?
         do { found = try await api.libraryItem(id, authKey: key) } catch { return }
+        guard authKey == key else { return }
         let known = found.map(newest) ?? confirmed[id]
-        guard authKey == key, var item = known ?? new, item.isIntact else { return }
-        guard edit(&item) else {
-            if let known, pending[id] == 1 { upsert(known) }
+        // Illisible en partie : le réécrire effacerait ce qu'on n'a pas su lire.
+        guard known?.isIntact ?? true, let item = merged(known, changes, isLive: isLive) else {
+            isSettled = true
+            if let known, known.isIntact, pending[id] == 1 { upsert(known) }
             return
         }
-        item.mtime = DateParsing.nowString()
         let accepted = await api.libraryPut(authKey: key, items: [item])
         guard authKey == key else { return }      // déconnecté entre-temps
+        isSettled = accepted
         if accepted { confirmed[id] = item }
         if pending[id] == 1 { upsert(item) }
     }

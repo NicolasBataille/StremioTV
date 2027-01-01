@@ -5,6 +5,7 @@ import Foundation
 /// JSON vers `https://api.strem.io/api/<method>`, réponse `{result}` ou `{error}`.
 struct StremioAPIClient {
     private let endpoint = Self.defaultEndpoint
+    private let linkEndpoint = Self.defaultLinkEndpoint
     private let session: URLSession
 
     /// API officielle. En debug, `STREMIO_API_BASE` permet de viser un faux
@@ -16,6 +17,16 @@ struct StremioAPIClient {
         }
         #endif
         return URL(string: "https://api.strem.io/api/")!
+    }
+
+    /// Service de connexion par code, séparé du reste (`LINK_API_URL`).
+    private static var defaultLinkEndpoint: URL {
+        #if DEBUG
+        if let raw = ProcessInfo.processInfo.environment["STREMIO_API_BASE"], let url = URL(string: raw + "v2/") {
+            return url
+        }
+        #endif
+        return URL(string: "https://link.stremio.com/api/v2/")!
     }
 
     init(session: URLSession = .shared) {
@@ -50,6 +61,32 @@ struct StremioAPIClient {
 
     func logout(authKey: String) async {
         _ = try? await postData("logout", body: ["type": "Logout", "authKey": authKey])
+    }
+
+    // MARK: - Connexion par code
+
+    func createLinkCode() async throws -> LinkCode {
+        try await link("create", ["type": "Create"], as: LinkCode.self)
+    }
+
+    /// Clé du compte une fois le code validé. Avant, le service répond par une
+    /// erreur, la même que pour un code périmé.
+    func linkedKey(for code: LinkCode) async throws -> String {
+        struct Key: Decodable { let authKey: String }
+        return try await link("read", ["type": "Read", "code": code.code], as: Key.self).authKey
+    }
+
+    private func link<T: Decodable>(_ path: String, _ query: KeyValuePairs<String, String>, as type: T.Type) async throws -> T {
+        var components = URLComponents(url: linkEndpoint.appending(path: path), resolvingAgainstBaseURL: true)
+        components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components?.url else { throw AddonError.badURL }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, _) = try await session.data(for: request)
+        let envelope = try JSONDecoder().decode(APIEnvelope<T>.self, from: data)
+        if let error = envelope.error { throw error }
+        guard let result = envelope.result else { throw AddonError.decoding("réponse API vide") }
+        return result
     }
 
     // MARK: - Bibliothèque (datastore — pas de tag "type" dans le body)
