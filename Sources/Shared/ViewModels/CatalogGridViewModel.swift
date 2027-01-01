@@ -1,39 +1,63 @@
 import Foundation
 import Observation
 
-/// Catalogue complet paginé (chargement progressif via l'extra `skip`).
+/// Catalogue complet paginé (chargement progressif via l'extra `skip`),
+/// filtrable par genre.
 @Observable
 @MainActor
 final class CatalogGridViewModel {
     private(set) var metas: [MetaPreview] = []
     private(set) var isLoading = false
     private(set) var reachedEnd = false
+    private(set) var failed = false
 
     private let client = AddonClient()
-    private let pageSize = 100 // Stremio pagine par tranches de 100
+    /// Nombre d'éléments reçus, doublons compris : c'est lui que `skip` attend.
+    @ObservationIgnored private var received = 0
+    @ObservationIgnored private var source: [String] = []
 
-    func loadFirstPage(base: String, type: String, catalogId: String) async {
-        guard metas.isEmpty else { return }
-        await loadMore(base: base, type: type, catalogId: catalogId)
+    /// Ouvre un catalogue. Sans effet s'il est déjà affiché (retour d'une fiche).
+    func open(base: String, type: String, catalogId: String, genre: String? = nil) async {
+        let wanted = [base, type, catalogId, genre ?? ""]
+        guard wanted != source || (metas.isEmpty && !isLoading) else { return }
+        source = wanted
+        metas = []; received = 0; reachedEnd = false; failed = false; isLoading = false
+        await loadMore()
     }
 
-    func loadMore(base: String, type: String, catalogId: String) async {
-        guard !isLoading, !reachedEnd else { return }
+    /// Le chargement appartient au modèle, pas à l'écran : un aller-retour entre
+    /// onglets ne l'interrompt pas à mi-chemin.
+    func loadMore() async {
+        guard !isLoading, !reachedEnd, source.count == 4 else { return }
         isLoading = true
-        defer { isLoading = false }
+        await Task { await fetchPage() }.value
+    }
 
+    private func fetchPage() async {
+        let request = source
         do {
             let page = try await client.catalog(
-                base: base, type: type, id: catalogId, skip: metas.count
+                base: request[0], type: request[1], id: request[2],
+                skip: received, genre: request[3].isEmpty ? nil : request[3]
             )
-            if page.isEmpty || page.count < pageSize {
-                reachedEnd = true
-            }
-            // Dédoublonnage défensif (certains add-ons renvoient des doublons).
-            let existing = Set(metas.map(\.id))
-            metas += page.filter { existing.contains($0.id) == false }
+            guard request == source else { return }   // catalogue changé entre-temps
+            received += page.count
+            // La taille d'une page varie selon l'add-on (49 chez Cinemeta) : seule
+            // une page sans rien de neuf marque la fin.
+            var seen = Set(metas.map(\.id))
+            let fresh = page.filter { seen.insert($0.id).inserted }
+            metas += fresh
+            reachedEnd = fresh.isEmpty
         } catch {
+            guard request == source else { return }
+            failed = metas.isEmpty
             reachedEnd = true
         }
+        isLoading = false
+    }
+
+    func retry() async {
+        reachedEnd = false; failed = false
+        await loadMore()
     }
 }

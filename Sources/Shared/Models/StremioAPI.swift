@@ -8,6 +8,9 @@ struct APIEnvelope<T: Decodable>: Decodable {
 }
 
 struct APIErrorBody: Decodable, LocalizedError {
+    /// « Session does not exist » : clé expirée ou révoquée.
+    static let sessionMissing = 1
+
     let code: Int
     let message: String
     let wrongEmail: Bool?

@@ -26,6 +26,9 @@ struct SubtitleOption: Identifiable, Hashable {
 @Observable
 @MainActor
 final class TrackController {
+    /// Valeur enregistrée quand les sous-titres sont coupés volontairement.
+    static let off = "OFF"
+
     var audioOptions: [AudioOption] = []
     var subtitleOptions: [SubtitleOption] = []
     var currentAudioId: Int32 = -1

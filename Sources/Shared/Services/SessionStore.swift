@@ -23,6 +23,10 @@ final class SessionStore {
     private let api = StremioAPIClient()
     private let keychain = KeychainStore()
     private let authAccount = "authKey"
+    private let emailKey = "stremio.account.email"
+
+    /// Adresse du compte, retenue pour l'afficher dès l'ouverture.
+    private(set) var email: String?
 
     var isReady: Bool { status == .loggedIn || status == .guest }
 
@@ -38,24 +42,37 @@ final class SessionStore {
         await restore()
     }
 
-    /// Au lancement : tente de restaurer une session via l'authKey du Keychain.
+    /// Au lancement : restaure la session depuis le Keychain. Si les add-ons du
+    /// compte sont déjà connus, l'app s'ouvre aussitôt et se met à jour derrière ;
+    /// une coupure réseau ne renvoie donc plus à l'écran de connexion.
     func restore() async {
         guard let key = keychain.get(authAccount) else {
             status = .loggedOut
             return
         }
-        status = .working
-        // Valide la session en chargeant la collection d'add-ons (plus fiable
-        // que loginWithToken). authKey invalide → déconnexion.
-        guard let addons = try? await api.addonCollection(authKey: key) else {
-            // On NE supprime PAS la clé : un souci réseau/décodage transitoire
-            // ne doit pas effacer la session (on réessaiera au prochain lancement).
+        email = UserDefaults.standard.string(forKey: emailKey)
+        let knowsAccount = repository.hasAccountAddons
+        status = knowsAccount ? .loggedIn : .working
+
+        // La bibliothèque part en même temps que les add-ons : « Reprendre » est
+        // la première chose que l'on cherche en ouvrant l'app.
+        async let libraryReady: Void = library.refresh()
+        do {
+            let addons = try await api.addonCollection(authKey: key)
+            repository.setAccountAddons(addons)
+            await libraryReady
+            status = .loggedIn
+        } catch let error as APIErrorBody where error.code == APIErrorBody.sessionMissing {
+            // Le serveur ne connaît plus cette clé : il faut se reconnecter.
+            errorMessage = knowsAccount ? "Ta session a expiré. Reconnecte-toi." : error.message
             status = .loggedOut
-            return
+        } catch {
+            // Réseau ou réponse illisible : la clé est conservée.
+            if !knowsAccount {
+                errorMessage = "Connexion à Stremio impossible. Vérifie ton réseau."
+                status = .loggedOut
+            }
         }
-        repository.setAccountAddons(addons)
-        await library.refresh()
-        status = .loggedIn
     }
 
     func login(email: String, password: String) async {
@@ -80,6 +97,8 @@ final class SessionStore {
         }
         keychain.delete(authAccount)
         user = nil
+        email = nil
+        UserDefaults.standard.removeObject(forKey: emailKey)
         repository.clearAccountAddons()
         library.clear()
         status = .loggedOut
@@ -96,6 +115,8 @@ final class SessionStore {
     private func finishLogin(_ auth: AuthResponse) async {
         keychain.set(auth.authKey, for: authAccount)
         user = auth.user
+        email = auth.user?.email
+        UserDefaults.standard.set(email, forKey: emailKey)
         if let addons = try? await api.addonCollection(authKey: auth.authKey) {
             repository.setAccountAddons(addons)
         }

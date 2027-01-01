@@ -21,9 +21,7 @@ import MobileVLCKit
 /// iOS. Les deux exposent une API `VLCMediaPlayer` identique.
 class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     private(set) var currentRequest: PlaybackRequest
-    private let resolveNext: (String) async -> PlaybackRequest?
-    private let onProgress: (String, UInt64, UInt64) -> Void
-    let onClose: () -> Void
+    let events: PlayerEvents
     private let prefs = PlaybackPreferences()
 
     // Options libVLC d'init :
@@ -45,14 +43,22 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     private var didApplyPrefs = false
     private var lastReportedMs: UInt64 = 0
 
-    init(request: PlaybackRequest,
-         resolveNext: @escaping (String) async -> PlaybackRequest?,
-         onProgress: @escaping (String, UInt64, UInt64) -> Void,
-         onClose: @escaping () -> Void) {
+    /// Cible d'un saut en attente : plusieurs appuis rapprochés s'additionnent,
+    /// puis un seul déplacement part vers le réseau.
+    private(set) var pendingSeekMs: UInt64?
+    private var seekWork: DispatchWorkItem?
+    /// Vrai tant que VLC peut encore annoncer l'ancienne position.
+    private var isSeekSettling = false
+
+    /// Sous-titres des add-ons. Ils peuvent arriver après le début de la lecture.
+    private var externalSubtitles: [SubtitleItem] = []
+    /// Piste VLC créée pour chaque sous-titre externe déjà chargé.
+    private var externalTracks: [String: Int32] = [:]
+    private var loadingExternal: (id: String, known: Set<Int32>)?
+
+    init(request: PlaybackRequest, events: PlayerEvents) {
         self.currentRequest = request
-        self.resolveNext = resolveNext
-        self.onProgress = onProgress
-        self.onClose = onClose
+        self.events = events
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -68,11 +74,29 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         loadAndPlay(currentRequest)
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Sans cela, l'économiseur d'écran se lance en plein film.
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
+        shutDown()
+    }
+
+    /// Enregistre la position puis arrête tout. Sans effet au second appel.
+    func shutDown() {
+        guard !isShutDown else { return }
         reportProgress()
+        isShutDown = true
+        seekWork?.cancel()
+        player.delegate = nil
         player.stop()
     }
+
+    private var isShutDown = false
 
     private func setupVideo() {
         videoView.frame = view.bounds
@@ -111,8 +135,8 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     /// Appelé au chargement d'une nouvelle requête (titre, bouton « suivant »…).
     func onLoadNewRequest(_ request: PlaybackRequest) {}
 
-    /// Présente le panneau de sélection des pistes (habillage propre à la plateforme).
-    func presentTracks(_ controller: TrackController) {}
+    /// Appelé quand le flux s'interrompt pour charger, puis quand il repart.
+    func onBufferingChanged(isBuffering: Bool) {}
 
     // MARK: - Intentions (déclenchées par les contrôles de la sous-classe)
 
@@ -123,6 +147,12 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         hasRenderedFirstFrame = false
         didApplyPrefs = false
         lastReportedMs = 0
+        pendingSeekMs = nil
+        isSeekSettling = false
+        seekWork?.cancel()
+        externalSubtitles = request.subtitles
+        externalTracks = [:]
+        loadingExternal = nil
         onLoadNewRequest(request)
         let media = VLCMedia(url: request.url)
         media.addOption(":network-caching=1500")
@@ -141,43 +171,43 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         onPlaybackStateChanged(isPlaying: player.isPlaying)
     }
 
-    func skipBackward(_ seconds: Int32 = 15) { player.jumpBackward(seconds) }
-    func skipForward(_ seconds: Int32 = 15) { player.jumpForward(seconds) }
+    /// Saute de `seconds` (négatif = recule). Les appuis rapprochés s'additionnent.
+    func skip(_ seconds: Int) {
+        let origin = Int64(positionMs)
+        let limit = durationMs > 2000 ? Int64(durationMs) - 2000 : Int64.max
+        seek(toMs: UInt64(min(max(0, origin + Int64(seconds) * 1000), limit)), delay: 0.35)
+    }
 
-    /// Positionne la lecture à un ratio 0…1 (scrubber tactile).
+    /// Va à une position exacte, après un court délai pour grouper les demandes.
+    func seek(toMs target: UInt64, delay: TimeInterval = 0) {
+        pendingSeekMs = target
+        isSeekSettling = true
+        seekWork?.cancel()
+        onTimeUpdate(currentMs: target, durationMs: durationMs, position: ratio(of: target))
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            self.player.time = VLCTime(int: Int32(clamping: target))
+            // La position annoncée par VLC met un instant à suivre, et ne bouge
+            // pas du tout en pause : la cible reste la référence jusqu'à la
+            // première annonce qui suit (voir `mediaPlayerTimeChanged`).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                if self?.pendingSeekMs == target { self?.isSeekSettling = false }
+            }
+        }
+        seekWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func seek(toPosition position: Float) {
-        player.position = max(0, min(1, position))
+        guard durationMs > 0 else { return }
+        seek(toMs: UInt64(Double(max(0, min(1, position))) * Double(durationMs)))
+    }
+
+    private func ratio(of ms: UInt64) -> Float {
+        durationMs > 0 ? Float(Double(ms) / Double(durationMs)) : 0
     }
 
     var isPlaying: Bool { player.isPlaying }
-
-    /// Y a-t-il un épisode après l'épisode courant dans la liste fournie ?
-    var hasNextEpisode: Bool {
-        guard let index = currentRequest.episodeIds.firstIndex(of: currentRequest.videoId) else { return false }
-        return index + 1 < currentRequest.episodeIds.count
-    }
-
-    /// Passe à l'épisode suivant en réutilisant le même provider.
-    func goNext() {
-        reportProgress()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let next = await self.resolveNext(self.currentRequest.videoId) {
-                self.loadAndPlay(next)
-            }
-        }
-    }
-
-    func openTrackMenu() {
-        buildTracks()
-        presentTracks(trackController)
-    }
-
-    func closePlayer() {
-        reportProgress()
-        player.stop()
-        onClose()
-    }
 
     // MARK: - Menu pistes (audio / sous-titres)
 
@@ -195,10 +225,13 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         }
         trackController.currentAudioId = player.currentAudioTrackIndex
 
-        var subtitles: [SubtitleOption] = [SubtitleOption(id: "off", language: "OFF", source: "", kind: .off)]
+        settleExternalTrack()
+        let externalIndexes = Set(externalTracks.values)
+        var subtitles: [SubtitleOption] = [SubtitleOption(id: "off", language: TrackController.off, source: "", kind: .off)]
         let subNames = (player.videoSubTitlesNames as? [String]) ?? []
         let subIndexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
-        for (offset, pair) in zip(subNames, subIndexes).enumerated() where pair.1.int32Value >= 0 {
+        for (offset, pair) in zip(subNames, subIndexes).enumerated()
+        where pair.1.int32Value >= 0 && !externalIndexes.contains(pair.1.int32Value) {
             let id = pair.1.int32Value
             let language = trackLanguage[id].map(LanguageNames.display)
             subtitles.append(SubtitleOption(
@@ -208,18 +241,19 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
                 kind: .embedded(id)
             ))
         }
-        for (index, subtitle) in currentRequest.subtitles.enumerated() {
+        for subtitle in externalSubtitles {
             guard let url = URL(string: subtitle.url) else { continue }
             subtitles.append(SubtitleOption(
-                id: "ext\(index)",
+                id: Self.externalId(url),
                 language: subtitle.displayLanguage,
                 source: "OpenSubtitles",
                 kind: .external(url)
             ))
         }
         trackController.subtitleOptions = subtitles
-        trackController.currentSubtitleId = player.currentVideoSubTitleIndex == -1
-            ? "off" : "emb\(player.currentVideoSubTitleIndex)"
+        let current = player.currentVideoSubTitleIndex
+        trackController.currentSubtitleId = current == -1
+            ? "off" : externalTracks.first { $0.value == current }?.key ?? "emb\(current)"
         trackController.subtitleDelayMs = Int(player.currentVideoSubTitleDelay / 1000)
 
         trackController.selectAudio = { [weak self] index in
@@ -232,13 +266,47 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             switch option.kind {
             case .off: self.player.currentVideoSubTitleIndex = -1
             case .embedded(let index): self.player.currentVideoSubTitleIndex = index
-            case .external(let url): self.player.addPlaybackSlave(url, type: .subtitle, enforce: true)
+            case .external(let url): self.selectExternalSubtitle(url)
             }
             self.prefs.subtitleLanguage = option.language
         }
         trackController.setDelay = { [weak self] milliseconds in
             self?.player.currentVideoSubTitleDelay = milliseconds * 1000
         }
+    }
+
+    private static func externalId(_ url: URL) -> String { "ext\(url.absoluteString)" }
+
+    /// Affiche un sous-titre externe ; s'il a déjà été chargé, réutilise sa piste.
+    private func selectExternalSubtitle(_ url: URL) {
+        settleExternalTrack()
+        let id = Self.externalId(url)
+        if let track = externalTracks[id] {
+            player.currentVideoSubTitleIndex = track
+            return
+        }
+        loadingExternal = (id, subtitleIndexes)
+        player.addPlaybackSlave(url, type: .subtitle, enforce: true)
+    }
+
+    /// Associe la piste apparue depuis le dernier ajout au sous-titre demandé.
+    private func settleExternalTrack() {
+        guard let loadingExternal else { return }
+        if let added = subtitleIndexes.subtracting(loadingExternal.known).max() {
+            externalTracks[loadingExternal.id] = added
+            self.loadingExternal = nil
+        }
+    }
+
+    private var subtitleIndexes: Set<Int32> {
+        Set(((player.videoSubTitlesIndexes as? [NSNumber]) ?? []).map(\.int32Value).filter { $0 >= 0 })
+    }
+
+    /// Les sous-titres des add-ons sont arrivés (éventuellement en cours de lecture).
+    func setExternalSubtitles(_ subtitles: [SubtitleItem]) {
+        guard subtitles.map(\.url) != externalSubtitles.map(\.url) else { return }
+        externalSubtitles = subtitles
+        if didApplyPrefs { applyPreferredSubtitle() }
     }
 
     /// Langue réelle de chaque piste (id → langue) via les métadonnées du média.
@@ -263,17 +331,22 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
                 player.currentAudioTrackIndex = match.int32Value
             }
         }
+        applyPreferredSubtitle()
+    }
+
+    private func applyPreferredSubtitle() {
+        let langs = trackLanguages()
         guard let preferred = prefs.subtitleLanguage else { return }
-        if preferred == "OFF" {
+        if preferred == TrackController.off {
             player.currentVideoSubTitleIndex = -1
             return
         }
         let indexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
         if let match = indexes.first(where: { $0.int32Value >= 0 && langs[$0.int32Value].map(LanguageNames.display) == preferred }) {
             player.currentVideoSubTitleIndex = match.int32Value
-        } else if let external = currentRequest.subtitles.first(where: { $0.displayLanguage == preferred }),
+        } else if let external = externalSubtitles.first(where: { $0.displayLanguage == preferred }),
                   let url = URL(string: external.url) {
-            player.addPlaybackSlave(url, type: .subtitle, enforce: true)
+            selectExternalSubtitle(url)
         }
     }
 
@@ -288,14 +361,17 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
 
     // MARK: - Progression
 
-    var currentMs: UInt64 { UInt64(max(0, player.time.intValue)) }
+    private var currentMs: UInt64 { UInt64(max(0, player.time.intValue)) }
+    /// Position à afficher et à enregistrer : la cible d'un saut en cours, sinon
+    /// celle de la vidéo.
+    var positionMs: UInt64 { pendingSeekMs ?? currentMs }
     var durationMs: UInt64 { UInt64(max(0, player.media?.length.intValue ?? 0)) }
 
     func reportProgress() {
-        let time = currentMs
-        guard time > 0 else { return }
+        let time = positionMs
+        guard time > 0, !isShutDown else { return }
         lastReportedMs = time
-        onProgress(currentRequest.videoId, time, durationMs)
+        events.onProgress(currentRequest.videoId, time, durationMs)
     }
 
     /// Formatage `h:mm:ss` / `mm:ss` d'une durée en millisecondes.
@@ -311,10 +387,11 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         switch player.state {
         case .buffering, .opening:
             if !hasRenderedFirstFrame { spinner.startAnimating() }
+            onBufferingChanged(isBuffering: true)
         case .playing:
             if !didResume, currentRequest.resumeOffsetMs > 0 {
                 didResume = true
-                player.time = VLCTime(int: Int32(min(currentRequest.resumeOffsetMs, UInt64(Int32.max))))
+                seek(toMs: currentRequest.resumeOffsetMs)
             }
             if !didApplyPrefs {
                 didApplyPrefs = true
@@ -324,11 +401,13 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         case .paused:
             onPlaybackStateChanged(isPlaying: false)
         case .error:
-            spinner.stopAnimating(); showError()
+            spinner.stopAnimating(); events.onFailed()
         case .ended:
-            spinner.stopAnimating(); reportProgress(); goNext()
+            spinner.stopAnimating()
+            // Un flux qui s'achève sans avoir montré d'image a échoué.
+            if hasRenderedFirstFrame { reportEnd(); events.onEnded() } else { events.onFailed() }
         case .stopped:
-            spinner.stopAnimating(); reportProgress()
+            spinner.stopAnimating()
         default:
             break
         }
@@ -340,20 +419,24 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             spinner.stopAnimating()
             onRenderedFirstFrame()
         }
-        onTimeUpdate(currentMs: currentMs, durationMs: durationMs, position: player.position)
-        if currentMs > lastReportedMs + 20_000 {
-            reportProgress()
-        }
+        onBufferingChanged(isBuffering: false)
+        if pendingSeekMs != nil, !isSeekSettling { pendingSeekMs = nil }
+        onTimeUpdate(currentMs: positionMs, durationMs: durationMs, position: ratio(of: positionMs))
+        if abs(Int64(positionMs) - Int64(lastReportedMs)) > 20_000 { reportProgress() }
     }
 
-    /// Alerte d'échec de lecture (surchargée au besoin). Ferme le lecteur sur OK.
-    func showError() {
-        let alert = UIAlertController(
-            title: "Lecture impossible",
-            message: "Ce flux n'a pas pu être lu. Essaie une autre source.",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.onClose() })
-        present(alert, animated: true)
+    /// En fin de média, VLC remet sa position à zéro : on enregistre la durée.
+    private func reportEnd() {
+        let end = durationMs > 0 ? durationMs : lastReportedMs
+        guard end > 0 else { return }
+        events.onProgress(currentRequest.videoId, end, end)
     }
+}
+
+/// Ce que le lecteur signale à la séance de lecture.
+struct PlayerEvents {
+    var onProgress: (_ videoId: String, _ offsetMs: UInt64, _ durationMs: UInt64) -> Void = { _, _, _ in }
+    var onEnded: () -> Void = {}
+    var onFailed: () -> Void = {}
+    var onClose: () -> Void = {}
 }

@@ -8,6 +8,9 @@ import Observation
 final class LibraryStore {
     private(set) var items: [LibraryItem] = []
     private(set) var isLoading = false
+    /// Vrai après la première réponse du compte (réussie ou non) : avant, une
+    /// bibliothèque vide veut seulement dire « pas encore arrivée ».
+    private(set) var hasLoaded = false
 
     private let api = StremioAPIClient()
     private let keychain = KeychainStore()
@@ -35,6 +38,7 @@ final class LibraryStore {
     // MARK: Synchronisation
 
     func refresh() async {
+        defer { hasLoaded = true }
         guard let key = authKey else { items = []; return }
         isLoading = true
         defer { isLoading = false }
@@ -43,7 +47,7 @@ final class LibraryStore {
         }
     }
 
-    func clear() { items = [] }
+    func clear() { items = []; hasLoaded = false }
 
     /// Ajoute / retire de la bibliothèque sauvegardée.
     func setSaved(metaId: String, type: String, name: String, poster: String?, saved: Bool) async {
@@ -53,7 +57,7 @@ final class LibraryStore {
         item.temp = false
         item.mtime = DateParsing.nowString()
         upsert(item)
-        await api.libraryPut(authKey: key, items: [item])
+        await push(item, key: key)
     }
 
     /// Enregistre la progression de lecture (reprise + marquage vu au-delà de 70 %).
@@ -82,7 +86,53 @@ final class LibraryStore {
         item.mtime = DateParsing.nowString()
 
         upsert(item)
-        await api.libraryPut(authKey: key, items: [item])
+        await push(item, key: key)
+    }
+
+    /// Fin de lecture, selon la règle de Stremio : au-delà de 90 %, la reprise
+    /// passe à l'épisode suivant déjà sorti, ou le titre quitte « Reprendre ».
+    func finishPlayback(metaId: String, videoId: String, next: MetaVideo?) async {
+        guard var item = item(for: metaId), item.state.videoId == videoId,
+              item.progress >= SeriesGuide.creditsThreshold else { return }
+        if let next {
+            item.state.videoId = next.id
+            item.state.overallTimeWatched += item.state.timeWatched
+            item.state.timeWatched = 0
+            item.state.flaggedWatched = 0
+            item.state.timeOffset = 1
+        } else {
+            item.state.timeOffset = 0
+        }
+        await save(item)
+    }
+
+    /// Retire un titre de « Reprendre » sans toucher à la bibliothèque.
+    func removeFromContinueWatching(_ metaId: String) async {
+        guard var item = item(for: metaId) else { return }
+        item.state.timeOffset = 0
+        await save(item)
+    }
+
+    /// Envois un par un, dans l'ordre : deux écritures rapprochées (progression
+    /// puis fin d'épisode) ne doivent pas se croiser sur le réseau.
+    @ObservationIgnored private var lastPush: Task<Void, Never>?
+
+    private func push(_ item: LibraryItem, key: String) async {
+        let previous = lastPush, api = api
+        let task = Task {
+            await previous?.value
+            await api.libraryPut(authKey: key, items: [item])
+        }
+        lastPush = task
+        await task.value
+    }
+
+    private func save(_ item: LibraryItem) async {
+        guard let key = authKey else { return }
+        var item = item
+        item.mtime = DateParsing.nowString()
+        upsert(item)
+        await push(item, key: key)
     }
 
     private func upsert(_ item: LibraryItem) {

@@ -1,127 +1,150 @@
 import SwiftUI
 
-/// Réglages : compte Stremio (connexion/déconnexion, rafraîchissement),
-/// liste des add-ons (compte + manuels) et ajout manuel.
+/// Réglages : chaque ligne fait une seule chose. Valider fait défiler les choix.
 struct SettingsView: View {
     @Environment(AddonRepository.self) private var repo
     @Environment(SessionStore.self) private var session
-    @State private var newURL = ""
+
+    private let preferences = PlaybackPreferences()
+    @State private var quality = PlaybackPreferences().quality
+    @State private var autoNext = PlaybackPreferences().autoPlayNext
     @State private var subtitleScale = PlaybackPreferences().subtitleScale
+    @State private var isRefreshing = false
+    @State private var removing: InstalledAddon?
+    @State private var confirmsLogout = false
+    @State private var newURL = ""
+
+    private static let scales = [40, 50, 65, 80, 100, 125, 150]
 
     var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 0) {
-                ScreenHeader(title: "Réglages")
-                List {
-                    accountSection
-                    playbackSection
-                    addonsSection
-                    addManualSection
-                    tipSection
+        ScrollView(.vertical, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 90) {
+                identity.frame(width: 440, alignment: .leading)
+                VStack(alignment: .leading, spacing: 46) {
+                    playback
+                    addons
+                    account
                 }
+                .frame(maxWidth: .infinity)
+            }
+            .padding(.horizontal, Stage.margin + 40)
+            .padding(.top, 190)
+            .padding(.bottom, 80)
+        }
+        .ignoresSafeArea()
+        .confirmationDialog("Retirer \(removing?.name ?? "cet add-on") de cet appareil ?",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+            Button("Retirer", role: .destructive) { if let removing { repo.remove(removing) }; removing = nil }
+            Button("Annuler", role: .cancel) { removing = nil }
+        } message: { Text("Il reviendra au prochain rafraîchissement s’il est encore sur ton compte.") }
+        .confirmationDialog("Se déconnecter de Stremio ?", isPresented: $confirmsLogout, titleVisibility: .visible) {
+            Button("Se déconnecter", role: .destructive) { Task { await session.logout() } }
+            Button("Annuler", role: .cancel) {}
+        }
+    }
+
+    private var identity: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            AppMark(size: 110)
+            Text("StremioTV").font(.display(44))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(session.status == .loggedIn ? "Connecté" : "Sans compte").foregroundStyle(Color.textPrimary)
+                if let email = session.email { Text(email).foregroundStyle(Color.textSecondary).lineLimit(1).minimumScaleFactor(0.7) }
+                Text("Version \(version)").foregroundStyle(Color.textTertiary).padding(.top, 12)
+            }
+            .font(.system(size: 25))
+        }
+    }
+
+    private var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "" }
+
+    private var playback: some View {
+        group("Lecture") {
+            row("Qualité", value: quality.label, detail: quality.explanation) {
+                quality = next(after: quality, in: QualityPreference.allCases)
+                preferences.quality = quality
+            }
+            row("Épisode suivant automatique", value: autoNext ? "Activé" : "Désactivé") {
+                autoNext.toggle()
+                preferences.autoPlayNext = autoNext
+            }
+            row("Taille des sous-titres", value: "\(subtitleScale) %", detail: "S’applique à la prochaine lecture.") {
+                subtitleScale = next(after: subtitleScale, in: Self.scales)
+                preferences.subtitleScale = subtitleScale
             }
         }
     }
 
-    private var playbackSection: some View {
-        Section("Lecture") {
-            HStack {
-                Label("Taille des sous-titres", systemImage: "captions.bubble")
-                Spacer()
-                Button { adjustSubtitleScale(-5) } label: { Image(systemName: "minus") }
-                    .buttonStyle(.borderedProminent).tint(Color(white: 0.3))
-                Text("\(subtitleScale) %").monospacedDigit().frame(width: 110)
-                Button { adjustSubtitleScale(+5) } label: { Image(systemName: "plus") }
-                    .buttonStyle(.borderedProminent).tint(Color(white: 0.3))
-            }
-        }
-    }
-
-    private func adjustSubtitleScale(_ delta: Int) {
-        subtitleScale = max(20, min(200, subtitleScale + delta))
-        PlaybackPreferences().subtitleScale = subtitleScale
-    }
-
-    @ViewBuilder private var accountSection: some View {
-        Section("Compte") {
+    private var addons: some View {
+        group("Add-ons") {
             if session.status == .loggedIn {
-                if let email = session.user?.email {
-                    Label(email, systemImage: "person.crop.circle")
-                }
-                Button {
-                    Task { await session.refreshAddons() }
-                } label: {
-                    Label("Rafraîchir les add-ons", systemImage: "arrow.clockwise")
-                }
-                Button(role: .destructive) {
-                    Task { await session.logout() }
-                } label: {
-                    Label("Se déconnecter", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            } else {
-                Label("Mode invité (Cinemeta)", systemImage: "person.crop.circle.badge.questionmark")
-                Button {
-                    session.requestLogin()
-                } label: {
-                    Label("Se connecter à Stremio", systemImage: "person.crop.circle.badge.plus")
+                row("Rafraîchir depuis le compte", value: isRefreshing ? "En cours…" : "\(repo.addons.count) installés") {
+                    guard !isRefreshing else { return }
+                    isRefreshing = true
+                    Task { await session.refreshAddons(); isRefreshing = false }
                 }
             }
-        }
-    }
-
-    private var addonsSection: some View {
-        Section("Add-ons (\(repo.addons.count))") {
             ForEach(repo.addons) { addon in
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(addon.name)
-                        Text(addon.base)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    sourceBadge(addon.source)
-                    Button(role: .destructive) {
-                        repo.remove(addon)
-                    } label: {
-                        Image(systemName: "trash")
-                    }
+                row(addon.manifest?.name ?? addon.name, value: capabilities(addon), detail: addon.manifest?.description) {
+                    if addon.source != .builtin { removing = addon }
                 }
             }
-        }
-    }
-
-    private var addManualSection: some View {
-        Section("Ajouter un add-on manuellement") {
-            TextField("https://…/manifest.json", text: $newURL)
-            Button("Ajouter") {
-                repo.addManual(newURL)
-                newURL = ""
+            HStack(spacing: 20) {
+                TextField("Adresse d’un add-on (https://…/manifest.json)", text: $newURL)
+                Button("Ajouter") { repo.addManual(newURL); newURL = "" }
+                    .buttonStyle(PillButtonStyle())
+                    .disabled(!canAdd)
+                    .opacity(canAdd ? 1 : 0.45)
             }
-            .disabled(AddonClient.normalizeBase(newURL).isEmpty)
         }
     }
 
-    private var tipSection: some View {
-        Section {
-            Text("Connecte ton compte Stremio pour récupérer automatiquement ton add-on RealDebrid. Ses flux sont des URLs HTTPS directes, lues nativement par l'Apple TV.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+    private var canAdd: Bool { AddonClient.normalizeBase(newURL).hasPrefix("http") }
+
+    private var account: some View {
+        group("Compte") {
+            if session.status == .loggedIn {
+                row("Se déconnecter", value: "") { confirmsLogout = true }
+            } else {
+                row("Se connecter à Stremio", value: "", detail: "Pour retrouver ta bibliothèque et tes add-ons.") { session.requestLogin() }
+            }
         }
     }
 
-    private func sourceBadge(_ source: InstalledAddon.Source) -> some View {
-        let label: String
-        switch source {
-        case .account: label = "compte"
-        case .manual: label = "manuel"
-        case .builtin: label = "défaut"
+    /// Ce que l'add-on apporte, plutôt que son adresse (qui contient la clé debrid).
+    private func capabilities(_ addon: InstalledAddon) -> String {
+        guard let manifest = addon.manifest else { return "" }
+        var parts: [String] = []
+        if !(manifest.catalogs ?? []).isEmpty { parts.append("Catalogues") }
+        if manifest.provides("stream") { parts.append("Sources") }
+        if manifest.provides("subtitles") { parts.append("Sous-titres") }
+        return parts.joined(separator: ", ")
+    }
+
+    private func group<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.system(size: 27, weight: .bold)).foregroundStyle(Color.textTertiary).padding(.leading, 26)
+            content()
         }
-        return Text(label)
-            .font(.caption2)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(.gray.opacity(0.3), in: Capsule())
+        .focusSection()
+    }
+
+    private func row(_ title: String, value: String, detail: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                    if let detail { RowDetail(text: detail, size: 22).lineLimit(2) }
+                }
+                Spacer(minLength: 20)
+                RowDetail(text: value, size: 26).lineLimit(1)
+            }
+        }
+        .buttonStyle(RowButtonStyle())
+    }
+
+    private func next<T: Equatable>(after value: T, in values: [T]) -> T {
+        guard let index = values.firstIndex(of: value) else { return values[0] }
+        return values[(index + 1) % values.count]
     }
 }

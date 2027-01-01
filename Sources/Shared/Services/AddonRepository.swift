@@ -37,6 +37,9 @@ final class AddonRepository {
         recombine()
     }
 
+    /// Des add-ons de compte ont déjà été enregistrés sur cet appareil.
+    var hasAccountAddons: Bool { !load(key: accountKey).isEmpty }
+
     func clearAccountAddons() {
         defaults.removeObject(forKey: accountKey)
         recombine()

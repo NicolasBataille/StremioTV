@@ -44,6 +44,21 @@ struct LibraryItem: Codable, Sendable, Identifiable {
                     posterShape: posterShape, background: nil, description: nil)
     }
 
+    /// « S2 · É6 » tiré de `video_id` (`tt123:2:6`). Bornes de bon sens pour
+    /// écarter les identifiants non standard (Kitsu, MAL…).
+    var episodeCode: String? {
+        guard type == "series", let parts = state.videoId?.split(separator: ":"), parts.count >= 3,
+              let season = Int(parts[parts.count - 2]), let episode = Int(parts[parts.count - 1]),
+              (0...99).contains(season), (1...9999).contains(episode) else { return nil }
+        return season == 0 ? "Spécial \(episode)" : "S\(season) · É\(episode)"
+    }
+
+    /// « 42 min restantes », ou « Épisode suivant » quand il n'est pas entamé.
+    var remainingLabel: String? {
+        if type == "series", state.timeOffset == 1 { return "Épisode suivant" }
+        return DurationLabel.remaining(offset: state.timeOffset, duration: state.duration)
+    }
+
     // MARK: Construction
 
     /// Nouvel item auto-créé par la lecture : `removed=true, temp=true`

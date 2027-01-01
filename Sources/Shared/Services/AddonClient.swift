@@ -45,9 +45,10 @@ struct AddonClient {
     /// `/catalog/{type}/{id}/skip=100&search=foo.json`.
     func catalog(
         base: String, type: String, id: String,
-        skip: Int? = nil, search: String? = nil
+        skip: Int? = nil, search: String? = nil, genre: String? = nil
     ) async throws -> [MetaPreview] {
         var extras: [String] = []
+        if let genre, !genre.isEmpty { extras.append("genre=\(escape(genre))") }
         if let skip, skip > 0 { extras.append("skip=\(skip)") }
         if let search, !search.isEmpty { extras.append("search=\(escape(search))") }
 
@@ -56,6 +57,15 @@ struct AddonClient {
         path += ".json"
 
         return try await get(path, as: CatalogResponse.self).metas ?? []
+    }
+
+    /// Épisodes récents et à venir de plusieurs séries (catalogue « calendrier »).
+    func calendar(base: String, seriesIds: [String]) async throws -> [MetaDetail] {
+        let ids = seriesIds.map(escape).joined(separator: ",")
+        return try await get(
+            "\(base)/catalog/series/calendar-videos/calendarVideosIds=\(ids).json",
+            as: DetailedCatalogResponse.self
+        ).items
     }
 
     func meta(base: String, type: String, id: String) async throws -> MetaDetail? {
@@ -106,6 +116,7 @@ struct AddonClient {
     private func escape(_ segment: String) -> String {
         var allowed = CharacterSet.urlPathAllowed
         allowed.insert(charactersIn: ":")
+        allowed.remove(charactersIn: "/&?#")
         return segment.addingPercentEncoding(withAllowedCharacters: allowed) ?? segment
     }
 }

@@ -8,6 +8,10 @@ struct PlaybackPreferences {
     private let subtitleKey = "playback.subtitleLanguage"
     private let scaleKey = "playback.subtitleScale"
 
+    private let qualityKey = "playback.quality"
+    private let autoNextKey = "playback.autoNext"
+    private let familyKey = "playback.sourceFamily"
+
     static let defaultSubtitleScale = 65
 
     init(defaults: UserDefaults = .standard) {
@@ -35,5 +39,33 @@ struct PlaybackPreferences {
     var subtitleLanguage: String? {
         get { defaults.string(forKey: subtitleKey) }
         nonmutating set { defaults.set(newValue, forKey: subtitleKey) }
+    }
+
+    /// Qualité visée par le choix automatique de la source.
+    var quality: QualityPreference {
+        get { defaults.string(forKey: qualityKey).flatMap(QualityPreference.init) ?? .auto }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: qualityKey) }
+    }
+
+    /// Enchaîner automatiquement les épisodes (activé par défaut).
+    var autoPlayNext: Bool {
+        get { defaults.object(forKey: autoNextKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: autoNextKey) }
+    }
+
+    /// Famille de source (`bingeGroup`) retenue pour un titre, afin de garder la
+    /// même version d'un épisode à l'autre. Limité aux 60 derniers titres.
+    func sourceFamily(for metaId: String) -> String? {
+        families.first { $0.first == metaId }?.last
+    }
+
+    func setSourceFamily(_ family: String?, for metaId: String) {
+        var kept = families.filter { $0.first != metaId }
+        if let family { kept.insert([metaId, family], at: 0) }
+        defaults.set(Array(kept.prefix(60)), forKey: familyKey)
+    }
+
+    private var families: [[String]] {
+        (defaults.array(forKey: familyKey) as? [[String]] ?? []).filter { $0.count == 2 }
     }
 }

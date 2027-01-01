@@ -4,8 +4,19 @@ import Foundation
 /// Contrat vérifié sur Stremio/stremio-core : tous les appels sont des POST
 /// JSON vers `https://api.strem.io/api/<method>`, réponse `{result}` ou `{error}`.
 struct StremioAPIClient {
-    private let endpoint = URL(string: "https://api.strem.io/api/")!
+    private let endpoint = Self.defaultEndpoint
     private let session: URLSession
+
+    /// API officielle. En debug, `STREMIO_API_BASE` permet de viser un faux
+    /// compte local pour les tests (jamais pris en compte en production).
+    private static var defaultEndpoint: URL {
+        #if DEBUG
+        if let raw = ProcessInfo.processInfo.environment["STREMIO_API_BASE"], let url = URL(string: raw) {
+            return url
+        }
+        #endif
+        return URL(string: "https://api.strem.io/api/")!
+    }
 
     init(session: URLSession = .shared) {
         self.session = session

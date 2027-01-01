@@ -14,4 +14,7 @@ struct PlaybackRequest: Identifiable {
     let subtitles: [SubtitleItem]
     var episodeIds: [String] = []       // ordre des épisodes (pour « suivant »)
     var providerBase: String? = nil     // add-on ayant fourni le flux (réutilisé)
+    var episodeTitle: String? = nil     // « S2 · É6  Poissons », sous le titre
+    var background: String? = nil
+    var logo: String? = nil
 }
