@@ -1,148 +1,192 @@
 import SwiftUI
 
-/// Onglet **Téléchargements** : les médias disponibles hors-ligne (et ceux en
-/// cours). Fonctionne **sans compte et sans réseau** — c'est le cœur du mode
-/// hors-ligne. Lit le fichier local via le lecteur existant.
+/// Titres gardés sur l'appareil. Fonctionne **sans compte et sans réseau**.
 struct DownloadsScreen: View {
     @Environment(DownloadStore.self) private var downloads
     @Environment(NetworkMonitor.self) private var network
+    @Environment(LocalPlayer.self) private var localPlayer
+    @Environment(AppNavigator.self) private var navigator
+    @Environment(\.metrics) private var metrics
 
-    @State private var playback: PlaybackRequest?
-    @State private var playingItem: DownloadItem?
+    private var pending: [DownloadItem] { downloads.sortedItems.filter { !$0.isPlayable } }
+    private var ready: [DownloadItem] { downloads.sortedItems.filter(\.isPlayable) }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if downloads.items.isEmpty {
-                    emptyState
-                } else {
-                    List {
-                        if network.isOffline {
-                            offlineBanner
-                        }
-                        ForEach(downloads.sortedItems) { item in
-                            DownloadRow(item: item, onPlay: { play(item) })
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        downloads.delete(id: item.id)
-                                    } label: {
-                                        Label("Supprimer", systemImage: "trash")
-                                    }
-                                }
-                        }
-                    }
-                    .listStyle(.plain)
+        Group {
+            if downloads.items.isEmpty {
+                ScrollView {
+                    StageMessage(icon: "arrow.down.circle", title: "Rien sur l’appareil",
+                                 detail: "Depuis une fiche, choisis « Télécharger » pour regarder un film ou un épisode sans réseau.",
+                                 actionTitle: network.isOffline ? nil : "Parcourir le catalogue") { navigator.show(.home) }
+                        .padding(.top, 110)
                 }
+            } else {
+                list
             }
-            .navigationTitle("Téléchargements")
         }
-        .fullScreenCover(item: $playback) { request in
-            PlayerView(
-                request: request,
-                onProgress: { _, offset, duration in
-                    if let id = playingItem?.id {
-                        downloads.recordPlaybackProgress(id: id, offsetMs: offset, durationMs: duration)
+        .background(Color.ink.ignoresSafeArea())
+        .navigationTitle("Téléchargements")
+        .sectionTitleDisplay()
+    }
+
+    private var list: some View {
+        List {
+            if network.isOffline {
+                Label("Pas de réseau : la lecture se fait depuis l’appareil.", systemImage: "wifi.slash")
+                    .font(.footnote.weight(.medium)).foregroundStyle(Color.dawn).rowStyle(metrics)
+            }
+            if !pending.isEmpty { section("En cours", pending) }
+            if !ready.isEmpty { section("Prêts à regarder", ready) }
+            Text(storage).font(.footnote).foregroundStyle(Color.textTertiary).rowStyle(metrics).padding(.top, 8)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 10)
+    }
+
+    private func section(_ title: String, _ items: [DownloadItem]) -> some View {
+        Section {
+            ForEach(items) { item in
+                DownloadRow(item: item) { localPlayer.play(item) }
+                    .rowStyle(metrics)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) { downloads.delete(id: item.id) } label: { Label("Supprimer", systemImage: "trash") }
                     }
-                },
-                onClose: { playback = nil }
-            )
-            .ignoresSafeArea()
+                    .contextMenu {
+                        Button { navigator.open(.detail(item.asPreview)) } label: { Label("Voir la fiche", systemImage: "info.circle") }
+                        DownloadMenuItems(item: item)
+                    }
+            }
+        } header: {
+            Text(title).font(.title3.weight(.bold)).foregroundStyle(Color.textPrimary).textCase(nil)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, metrics.margin).padding(.vertical, 8)
+                .background(Color.ink)
+                .listRowInsets(EdgeInsets())
         }
     }
 
-    private var emptyState: some View {
-        ContentUnavailableView {
-            Label("Aucun téléchargement", systemImage: "arrow.down.circle")
-        } description: {
-            Text("Télécharge un film ou un épisode depuis ses sources pour le regarder hors-ligne.")
-        }
-    }
-
-    private var offlineBanner: some View {
-        Label("Mode hors-ligne — lecture depuis l'appareil", systemImage: "wifi.slash")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .listRowSeparator(.hidden)
-    }
-
-    private func play(_ item: DownloadItem) {
-        guard item.isPlayable else { return }
-        playingItem = item
-        playback = PlaybackRequest(
-            url: downloads.localURL(for: item),
-            metaId: item.metaId, type: item.type, name: item.name, poster: item.poster,
-            videoId: item.videoId, resumeOffsetMs: item.resumeOffsetMs,
-            subtitles: downloads.localSubtitle(for: item).map { [$0] } ?? []
-        )
+    private var storage: String {
+        let used = ready.reduce(Int64(0)) { $0 + $1.totalBytes }
+        return [used > 0 ? "\(DeviceStorage.label(used)) utilisés" : nil, DeviceStorage.freeLabel.map { "\($0) libres" }]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }
 
-/// Une ligne de la liste des téléchargements : vignette, titre, état.
+private extension View {
+    func rowStyle(_ metrics: Metrics) -> some View {
+        listRowInsets(EdgeInsets(top: 8, leading: metrics.margin, bottom: 8, trailing: metrics.margin))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+    }
+}
+
+private extension DownloadItem {
+    var asPreview: MetaPreview {
+        MetaPreview(id: metaId, type: type, name: name, poster: poster, posterShape: nil, background: nil, description: nil)
+    }
+
+    /// Part déjà regardée, tant qu'il reste quelque chose à voir.
+    var watchedRatio: Double? {
+        guard durationMs > 0, resumeOffsetMs > 0 else { return nil }
+        let ratio = Double(resumeOffsetMs) / Double(durationMs)
+        return ratio < SeriesGuide.creditsThreshold ? ratio : nil
+    }
+}
+
+/// Un titre téléchargé : image, épisode, état.
 private struct DownloadRow: View {
-    @Environment(DownloadStore.self) private var downloads
     let item: DownloadItem
     let onPlay: () -> Void
+    @Environment(DownloadStore.self) private var downloads
+    @Environment(AppNavigator.self) private var navigator
+    @Environment(\.metrics) private var metrics
+
+    private var thumbWidth: CGFloat { metrics.isWide ? 176 : 134 }
 
     var body: some View {
-        HStack(spacing: 12) {
-            AsyncImage(url: URL(string: item.poster ?? "")) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                RoundedRectangle(cornerRadius: 6).fill(.gray.opacity(0.25))
-            }
-            .frame(width: 54, height: 80)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                if item.type == "series", item.videoTitle != item.name, !item.videoTitle.isEmpty {
-                    Text(item.videoTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        HStack(spacing: 0) {
+            Button { if item.isPlayable { onPlay() } } label: {
+                HStack(spacing: 14) {
+                    thumbnail
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name).font(.subheadline.weight(.semibold)).foregroundStyle(Color.textPrimary).lineLimit(2)
+                        if item.type == "series", item.videoTitle != item.name {
+                            Text(item.videoTitle).font(.caption).foregroundStyle(Color.textSecondary).lineLimit(1)
+                        }
+                        status
+                    }
+                    .multilineTextAlignment(.leading)
+                    Spacer(minLength: 8)
                 }
-                statusLine
             }
-            Spacer(minLength: 8)
-            trailingControl
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { if item.isPlayable { onPlay() } }
-    }
-
-    @ViewBuilder private var statusLine: some View {
-        switch item.status {
-        case .completed:
-            Label(item.sizeText ?? "Prêt hors-ligne", systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(Color.brand)
-        case .downloading, .queued:
-            VStack(alignment: .leading, spacing: 3) {
-                ProgressView(value: item.progress).tint(.brand)
-                Text(item.sizeText ?? "Téléchargement…").font(.caption2).foregroundStyle(.secondary)
-            }
-        case .paused:
-            Label("En pause — \(item.sizeText ?? "")", systemImage: "pause.circle")
-                .font(.caption).foregroundStyle(.secondary)
-        case .failed:
-            Label(item.failureReason ?? "Échec du téléchargement", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.orange).lineLimit(2)
+            .buttonStyle(RowButtonStyle())
+            .accessibilityHint(item.isPlayable ? "Lance la lecture" : "")
+            control
         }
     }
 
-    @ViewBuilder private var trailingControl: some View {
+    private var thumbnail: some View {
+        RemoteImage(url: Artwork.backdrop(id: item.metaId, nil) ?? Artwork.poster(item.poster), side: thumbWidth) {
+            PosterFallback(name: item.name, size: 12)
+        }
+        .frame(width: thumbWidth, height: thumbWidth * 9 / 16)
+        .overlay {
+            if item.isPlayable {
+                Image(systemName: "play.fill").font(.system(size: 15)).foregroundStyle(.white)
+                    .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
+            } else {
+                Color.ink.opacity(0.5)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let ratio = item.watchedRatio { ProgressLine(value: ratio, height: 4).padding(7) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var status: some View {
         switch item.status {
         case .completed:
-            Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(Color.brand)
+            Text([item.weightLabel, item.streamTitle.replacingOccurrences(of: "\n", with: " ")].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption).foregroundStyle(Color.textTertiary).lineLimit(1)
         case .downloading, .queued:
-            Button { downloads.pause(id: item.id) } label: {
-                Image(systemName: "pause.circle").font(.title2)
-            }.buttonStyle(.plain).tint(.secondary)
+            Text([item.statusLabel, item.weightLabel].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Color.brandSoft).lineLimit(1)
         case .paused:
-            Button { downloads.resume(id: item.id) } label: {
-                Image(systemName: "arrow.down.circle").font(.title2)
-            }.buttonStyle(.plain).tint(.brand)
+            Text(["En pause", item.weightLabel].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Color.textSecondary).lineLimit(1)
         case .failed:
-            Button { downloads.retry(id: item.id) } label: {
-                Image(systemName: "arrow.clockwise.circle").font(.title2)
-            }.buttonStyle(.plain).tint(.brand)
+            Text(item.failureReason ?? "Le téléchargement a échoué.")
+                .font(.caption.weight(.medium)).foregroundStyle(Color.dawn).lineLimit(2)
         }
+    }
+
+    @ViewBuilder private var control: some View {
+        switch item.status {
+        case .completed:
+            Menu {
+                Button { navigator.open(.detail(item.asPreview)) } label: { Label("Voir la fiche", systemImage: "info.circle") }
+                DownloadMenuItems(item: item)
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.textSecondary)
+                    .frame(width: 48, height: 56).contentShape(Rectangle())
+            }
+            .padding(.trailing, -10)
+            .accessibilityLabel("Plus d’actions pour \(item.name)")
+        case .downloading, .queued: controlButton("Mettre en pause") { downloads.pause(id: item.id) }
+        case .paused: controlButton("Reprendre le téléchargement") { downloads.resume(id: item.id) }
+        case .failed: controlButton("Réessayer") { downloads.retry(id: item.id) }
+        }
+    }
+
+    private func controlButton(_ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            DownloadGlyph(item: item, size: 28).frame(width: 48, height: 56).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, -10)
+        .accessibilityLabel(label)
     }
 }
