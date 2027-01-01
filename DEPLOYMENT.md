@@ -1,15 +1,16 @@
 # Déploiement TestFlight (tests internes)
 
-Deux apps sont livrées sur TestFlight, **en tests internes uniquement** (pas de
-Beta App Review, build dispo dès la fin du traitement Apple) :
+Une seule fiche App Store Connect, deux plateformes, **en tests internes
+uniquement** (pas de Beta App Review, build dispo dès la fin du traitement Apple) :
 
 | App | Cible | Bundle ID | Appareils |
 |-----|-------|-----------|-----------|
 | StremioTV | `StremioTV-iOS` | `com.nicolasbataille.stremiotv` | iPhone + iPad |
-| StremioTV Apple TV | `StremioTV` | `com.nicolasbataille.stremiotv.tv` | Apple TV |
+| StremioTV | `StremioTV` | `com.nicolasbataille.stremiotv` | Apple TV |
 
-Le build + l'upload se déclenchent **au push d'un tag `v*`** via GitHub Actions
-(`.github/workflows/testflight.yml`). Signature **automatique** (certificats
+Deux façons d'envoyer : **depuis le Mac** avec `scripts/testflight.sh` (iOS et
+tvOS, voir § 3), ou **au push d'un tag `v*`** via GitHub Actions
+(`.github/workflows/testflight.yml`, iOS seulement). Signature **automatique** (certificats
 « cloud-managed » gérés par Xcode via la clé API — aucun dépôt de certificats à
 maintenir).
 
@@ -41,24 +42,20 @@ ASC_KEY_ID=... ASC_ISSUER_ID=... P8_PATH=~/Downloads/AuthKey_XXXX.p8 \
 ```
 > S'enregistrent aussi automatiquement au 1er build (`-allowProvisioningUpdates`).
 
-### d. Fiches d'app (⚠️ UI web — pas la clé API)
-Créer une *fiche d'app* n'est **pas** possible via clé API (limitation Apple).
-Comme iOS et tvOS ont des Bundle IDs différents, ce sont **deux fiches** :
+### d. Fiche d'app (⚠️ UI web — pas la clé API)
+Créer une *fiche d'app* n'est **pas** possible via clé API (limitation Apple) :
+App Store Connect → **Apps → ➕ New App**, plateforme **iOS**, Bundle ID
+`com.nicolasbataille.stremiotv` (SKU = un texte unique quelconque).
 
-App Store Connect → **Apps → ➕ New App**, deux fois :
-
-| # | Plateforme | Bundle ID | Nom |
-|---|-----------|-----------|-----|
-| 1 | **iOS** | `com.nicolasbataille.stremiotv` | StremioTV |
-| 2 | **tvOS** | `com.nicolasbataille.stremiotv.tv` | StremioTV Apple TV |
-
-(SKU = un texte unique quelconque, ex. le Bundle ID.)
+L'Apple TV s'ajoute ensuite à cette même fiche : **➕ → tvOS** dans la barre
+latérale de l'app, ou par l'API (`POST /v1/appStoreVersions`, `platform: TV_OS`).
+Fait le 1er janvier 2027.
 
 > Alternative CLI (Apple ID + 2FA interactive, pas la clé API) :
 > `APPLE_ID=toi@mail APPLE_TEAM_ID=... bundle exec fastlane register_apps`
 
 ### d. Testeurs internes
-Pour **chaque** app : TestFlight → **Internal Testing** → crée un groupe
+TestFlight → **Internal Testing** → crée un groupe
 interne → ajoute les testeurs (doivent être des utilisateurs de ton équipe App
 Store Connect). Les testeurs internes reçoivent **chaque build** automatiquement.
 
@@ -95,7 +92,19 @@ numéro de run CI (toujours croissant).
 
 Déclenchement **manuel** possible : onglet **Actions → TestFlight → Run workflow**.
 
-### En local (facultatif)
+### Depuis le Mac
+
+```bash
+export APPLE_TEAM_ID=... ASC_KEY_ID=... ASC_ISSUER_ID=...
+export ASC_KEY_PATH=~/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
+scripts/testflight.sh ios
+scripts/testflight.sh tvos
+```
+
+La version vient de `MARKETING_VERSION` (`project.yml`), le numéro de build de
+l'heure. `ARCHIVE_ONLY=1` archive sans envoyer. Fonctionne écran verrouillé.
+
+### Avec fastlane (facultatif)
 
 ```bash
 export ASC_KEY_ID=...            ASC_ISSUER_ID=...

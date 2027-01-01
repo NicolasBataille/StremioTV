@@ -80,7 +80,8 @@ targets:
           NSAllowsArbitraryLoads: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nicolasbataille.stremiotv.tv
+        # Même identifiant que l'app iOS : une seule fiche App Store Connect.
+        PRODUCT_BUNDLE_IDENTIFIER: com.nicolasbataille.stremiotv
         TARGETED_DEVICE_FAMILY: "3"
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         CODE_SIGN_STYLE: Automatic

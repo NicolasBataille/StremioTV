@@ -22,7 +22,7 @@ require "shellwords"
 IOS_SCHEME  = "StremioTV-iOS"
 TVOS_SCHEME = "StremioTV"
 IOS_APP_ID  = ENV["IOS_BUNDLE_ID"]  || "com.nicolasbataille.stremiotv"
-TVOS_APP_ID = ENV["TVOS_BUNDLE_ID"] || "com.nicolasbataille.stremiotv.tv"
+TVOS_APP_ID = ENV["TVOS_BUNDLE_ID"] || "com.nicolasbataille.stremiotv"
 TEAM_ID     = ENV["APPLE_TEAM_ID"]
 
 # Version marketing : accepte "0.2.0" ou "v0.2.0" (tag git). Toute valeur non

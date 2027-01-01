@@ -130,45 +130,41 @@ l'app les met de côté et dit combien (il faudrait le streaming-server
 ```
 Sources/
   Shared/                     ── code commun iOS + tvOS ──
-    Models/                   Manifest, MetaItem, StreamItem, InstalledAddon,
-                              LibraryItem, PlaybackRequest/Preferences, StremioAPI…
+    Models/                   réponses des add-ons et du compte, SeriesGuide (où
+                              en est une série : à voir, vu, à venir), ReleaseLabel
+                              (dates), LibraryItem (règles de progression)
     Services/                 AddonClient, StremioAPIClient, KeychainStore,
-                              AddonRepository, SessionStore, LibraryStore
-    ViewModels/               Home, Search, CatalogGrid, Detail (@Observable)
-    Common/                   Theme (couleurs/backdrop/langues), TrackController
-    Player/
-      VLCPlayerCore.swift     cœur de lecture VLC partagé (UIViewController) :
-                              reprise, pistes audio/sous-titres, progression.
-                              import conditionnel TVVLCKit / MobileVLCKit.
-  tvOS/                       ── habillage Apple TV (focus / télécommande) ──
-    StremioTVApp.swift        @main tvOS
-    Views/                    Root, MainTab, Home, MetaDetail, StreamsList,
-                              PlayerView (overlay + télécommande), Settings…
-    Assets.xcassets           App Icon & Top Shelf (brand assets tvOS)
-  iOS/                        ── habillage iPhone / iPad (tactile) ──
-    StremioApp.swift          @main iOS
-    Views/                    RootView, MainShell (onglets/sidebar adaptatifs),
-                              HomeScreen, SearchScreen, LibraryScreen,
-                              CatalogGridScreen, DetailScreen, StreamsScreen,
-                              PlayerView (contrôles tactiles), TrackSelectionSheet,
-                              SettingsScreen, LoginScreen, PosterComponents…
-    Assets.xcassets           AppIcon (icône iOS générée)
-Vendor/
-  TVVLCKit.xcframework        lecteur VLC tvOS   (scripts/fetch_vlckit.sh)
-  MobileVLCKit.xcframework    lecteur VLC iOS    (scripts/fetch_vlckit.sh)
-Tests/                        XCTest unitaires (décodage + logique + repository)
-UITests/                      XCUITest (login + parcours invité) — cible tvOS
-fastlane/                     Fastfile/Appfile — livraison TestFlight (voir DEPLOYMENT.md)
-.github/workflows/testflight.yml  CI : build + upload TestFlight au tag v*
-scripts/fetch_vlckit.sh       récupère TVVLCKit + MobileVLCKit
-scripts/make_assets.py        génère les brand assets tvOS
-scripts/make_ios_icon.py      génère l'icône iOS
-scripts/test_account.sh       teste le pipeline compte+RealDebrid (sortie caviardée)
+                              AddonRepository, SessionStore, LibraryStore,
+                              téléchargements (Download…)
+    Playback/                 StreamResolver (interroge les add-ons), StreamRanking
+                              (classe les sources), PlaybackSession (une séance :
+                              source, repli, épisode suivant, progression)
+    Player/VLCPlayerCore      cœur de lecture VLC (TVVLCKit / MobileVLCKit)
+    ViewModels/               Home, CatalogGrid, Detail, Search (@Observable)
+    Design/                   couleurs, typographie, images et logos
+  tvOS/                       ── Apple TV (focus / télécommande) ──
+    Views/                    Root, MainTab, Home, Catalog, Detail, Sources,
+                              Library, Search, Settings, Login
+    Player/                   PlayerScreen (attente, échec), PlayerSurface
+                              (télécommande), PlayerOverlay (commandes, panneaux)
+    Components/               Spotlight (titre visé), Tiles, Styles
+  iOS/                        ── iPhone / iPad (tactile) ──
+    Navigation/ Views/ Player/ Components/
+Vendor/                       TVVLCKit et MobileVLCKit (scripts/fetch_vlckit.sh)
+Tests/                        tests unitaires
+UITests/, UITests-iOS/        tests d'interface Apple TV, iPhone / iPad
+fastlane/, .github/workflows/ livraison TestFlight (voir DEPLOYMENT.md)
+scripts/                      deploy_appletv.sh, fetch_vlckit.sh, icônes,
+                              test_account.sh (compte + RealDebrid, sortie caviardée)
 ```
+
+La progression n'est jamais écrite à partir d'une copie ancienne : `LibraryStore`
+rejoue chaque changement sur la version du compte, et n'envoie rien s'il n'a pas
+pu la lire. Les autres apps Stremio partagent ces données.
 
 ## Limites connues
 
-- Les épisodes marqués « vus » sur le compte sont lus, pas encore écrits. Pas de Trakt.
+- Pas de Trakt.
 - Dolby Vision sans couche HDR10 : couleurs faussées par VLC 3, ces sources passent après les autres.
 - Lecture torrent native non incluse (RealDebrid couvre le besoin).
 - Re-signer ~1×/an (profils de dev, hors App Store).
