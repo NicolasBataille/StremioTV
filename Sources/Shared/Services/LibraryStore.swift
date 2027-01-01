@@ -6,7 +6,7 @@ import Observation
 ///
 /// Le compte est partagé avec les autres apps Stremio, et un envoi remplace tout
 /// l'élément. Règle : **on ne réécrit jamais une copie ancienne ou inventée**.
-/// Chaque changement est rejoué sur la version du serveur, relue si besoin ; si
+/// Chaque changement est rejoué sur la version du serveur, relue juste avant ; si
 /// elle est illisible, rien n'est envoyé.
 @Observable
 @MainActor
@@ -25,20 +25,18 @@ final class LibraryStore {
     @ObservationIgnored private let readAuthKey: () -> String?
     private var authKey: String? { usesAccount ? readAuthKey() : nil }
 
-    /// Dernière version connue du serveur, et quand elle a été lue ou écrite.
-    @ObservationIgnored private var remote: [String: (item: LibraryItem, date: Date)] = [:]
+    /// Dernières versions acceptées par le compte : une réponse plus ancienne
+    /// (partie avant, ou servie par une copie en retard) ne les remplace pas.
+    @ObservationIgnored private var confirmed: [String: LibraryItem] = [:]
     /// Changements affichés mais pas encore confirmés, par titre.
     @ObservationIgnored private var pending: [String: Int] = [:]
     @ObservationIgnored private var lastWrite: Task<Void, Never>?
     @ObservationIgnored private var lastRefresh: Date?
+    @ObservationIgnored private var retry: Task<Void, Never>?
 
-    /// Au-delà, la version connue est relue avant d'écrire.
-    @ObservationIgnored private let freshness: TimeInterval
-
-    init(api: StremioAPIClient = StremioAPIClient(), freshness: TimeInterval = 300,
+    init(api: StremioAPIClient = StremioAPIClient(),
          authKey: @escaping () -> String? = { KeychainStore().get("authKey") }) {
         self.api = api
-        self.freshness = freshness
         self.readAuthKey = authKey
     }
 
@@ -63,18 +61,56 @@ final class LibraryStore {
 
     // MARK: Lecture
 
+    /// Vrai si la position affichée vient bien du compte.
+    func isRead(_ metaId: String) -> Bool { lastRefresh != nil || confirmed[metaId] != nil }
+
     func refresh() async {
+        if await !load() { retryLater() }
+    }
+
+    private func load() async -> Bool {
         defer { hasLoaded = true }
-        guard let key = authKey else { items = []; return }
+        guard let key = authKey else { items = []; return true }
         isLoading = true
         defer { isLoading = false }
         let asked = Date()
-        guard let found = try? await api.libraryGet(authKey: key), authKey == key else { return }
+        guard let found = try? await api.libraryGet(authKey: key) else { return false }
+        guard authKey == key else { return true }
         lastRefresh = Date()
-        // Un titre modifié ici entre-temps garde sa version, plus récente.
-        let keep = Set(pending.keys).union(remote.filter { $0.value.date > asked }.keys)
-        items = found.filter { !keep.contains($0.id) } + items.filter { keep.contains($0.id) }
-        for item in found where !keep.contains(item.id) { remote[item.id] = (item, asked) }
+        let received = Set(found.map(\.id))
+        // Créés ici pendant la demande : la réponse ne les connaît pas encore.
+        let created = confirmed.values.filter { !received.contains($0.id) && $0.mtimeDate > asked }
+        let latest = (found.map(newest) + created).filter { pending[$0.id] == nil }
+        items = latest + items.filter { pending[$0.id] != nil }
+        for item in latest { confirmed[item.id] = item }
+        return true
+    }
+
+    /// Sortie de veille : le réseau arrive souvent quelques secondes après l'app.
+    private func retryLater() {
+        retry?.cancel()
+        retry = Task { [weak self] in
+            for delay in [3, 10, 30] {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self, self.lastRefresh == nil else { return }
+                if await self.load() { return }
+            }
+        }
+    }
+
+    /// Relit un titre si la bibliothèque n'a pas pu l'être (ouverture d'une fiche).
+    func ensureRead(_ metaId: String) async {
+        guard let key = authKey, !isRead(metaId), pending[metaId] == nil,
+              let found = try? await api.libraryItem(metaId, authKey: key),
+              authKey == key, pending[metaId] == nil else { return }
+        let item = newest(found)
+        confirmed[metaId] = item
+        upsert(item)
+    }
+
+    private func newest(_ item: LibraryItem) -> LibraryItem {
+        guard let ours = confirmed[item.id], ours.mtimeDate > item.mtimeDate else { return item }
+        return ours
     }
 
     /// Retour dans l'app : on a pu regarder la suite sur un autre appareil.
@@ -85,8 +121,9 @@ final class LibraryStore {
     }
 
     func clear() {
+        retry?.cancel()
         items = []
-        remote = [:]
+        confirmed = [:]
         lastRefresh = nil
         hasLoaded = false
     }
@@ -105,15 +142,16 @@ final class LibraryStore {
 
     /// Enregistre la progression, selon les règles de Stremio (`TimeChanged` de
     /// `stremio-core`). `videos` : tous les épisodes de la série, nécessaires
-    /// pour noter celui-ci comme vu.
+    /// pour noter celui-ci comme vu. `keepingPlace` : voir `LibraryItem`.
     func recordProgress(
         metaId: String, type: String, name: String, poster: String?,
-        videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64, videos: [MetaVideo] = []
+        videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64, videos: [MetaVideo] = [],
+        keepingPlace: Bool = false
     ) async {
         let new = LibraryItem(autoCreatedId: metaId, type: type, name: name, poster: poster)
         await change(metaId, orCreate: new) { item in
-            item.recordProgress(videoId: videoId, offset: timeOffsetMs, duration: durationMs, videos: videos)
-            return true
+            item.recordProgress(videoId: videoId, offset: timeOffsetMs, duration: durationMs, videos: videos,
+                                keepingPlace: keepingPlace)
         }
     }
 
@@ -159,22 +197,18 @@ final class LibraryStore {
             let left = (pending[id] ?? 1) - 1
             pending[id] = left > 0 ? left : nil
         }
-        let known: LibraryItem?
-        if let copy = remote[id], Date().timeIntervalSince(copy.date) < freshness {
-            known = copy.item
-        } else {
-            guard let found = try? await api.libraryGet(authKey: key, ids: [id]) else { return }
-            known = found.first { $0.id == id }
+        let found: LibraryItem?
+        do { found = try await api.libraryItem(id, authKey: key) } catch { return }
+        let known = found.map(newest) ?? confirmed[id]
+        guard authKey == key, var item = known ?? new, item.isIntact else { return }
+        guard edit(&item) else {
+            if let known, pending[id] == 1 { upsert(known) }
+            return
         }
-        guard var item = known ?? new, edit(&item), authKey == key else { return }
         item.mtime = DateParsing.nowString()
         let accepted = await api.libraryPut(authKey: key, items: [item])
         guard authKey == key else { return }      // déconnecté entre-temps
-        if accepted {
-            remote[id] = (item, Date())
-        } else {
-            remote[id] = nil      // état du serveur incertain : à relire
-        }
+        if accepted { confirmed[id] = item }
         if pending[id] == 1 { upsert(item) }
     }
 

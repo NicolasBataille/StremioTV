@@ -116,6 +116,7 @@ final class SessionStore {
     }
 
     private func finishLogin(_ auth: AuthResponse) async {
+        library.clear()      // rien d'un compte précédent ne doit passer dans celui-ci
         keychain.set(auth.authKey, for: authAccount)
         library.usesAccount = true
         user = auth.user

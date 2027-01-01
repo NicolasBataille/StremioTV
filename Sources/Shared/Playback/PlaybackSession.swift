@@ -19,6 +19,10 @@ final class PlaybackSession: Identifiable {
         case noSource
         case onlyTorrents
         case allFailed
+        case notReady
+
+        /// Des sources existent, mais aucune n'a pu être lue.
+        var isAboutSources: Bool { self == .allFailed || self == .notReady }
 
         var title: String {
             switch self {
@@ -27,6 +31,7 @@ final class PlaybackSession: Identifiable {
             case .noSource: return "Aucune source pour l’instant"
             case .onlyTorrents: return "Sources illisibles ici"
             case .allFailed: return "Lecture impossible"
+            case .notReady: return "Sources pas prêtes"
             }
         }
 
@@ -42,6 +47,8 @@ final class PlaybackSession: Identifiable {
                 return "Tes add-ons ne proposent que des torrents. Il faut un service debrid (RealDebrid…) pour les lire sur cet appareil."
             case .allFailed:
                 return "Les sources essayées n’ont pas répondu. Choisis-en une autre, ou réessaie dans un moment."
+            case .notReady:
+                return "Ton add-on a envoyé un court message vidéo à la place du titre : fichier en préparation, limite atteinte ou abonnement debrid à renouveler. Essaie une autre source, ou vérifie ton compte debrid."
             }
         }
     }
@@ -70,6 +77,10 @@ final class PlaybackSession: Identifiable {
     /// Sources déjà relancées une fois après une coupure en cours de lecture.
     @ObservationIgnored private var retriedIds = Set<String>()
     @ObservationIgnored private var hasPlayedCurrent = false
+    @ObservationIgnored private var sawPlaceholder = false
+    /// Le compte n'avait pas pu être lu au lancement : une lecture plus avancée
+    /// qu'on y découvrirait ensuite ne doit pas être remplacée.
+    @ObservationIgnored private let keepsPlace: Bool
     @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var requestedStream: StreamItem?
@@ -82,6 +93,7 @@ final class PlaybackSession: Identifiable {
         self.requestedStream = stream
         self.addons = addons
         self.library = library
+        keepsPlace = !library.isRead(meta.id)
     }
 
     private var type: String { meta.type ?? "movie" }
@@ -157,7 +169,7 @@ final class PlaybackSession: Identifiable {
         // Le lecteur signale encore sa position en disparaissant, donc après la
         // fermeture : utile en cours de film (au plus près de l'arrêt), mais un
         // titre déjà terminé reviendrait dans « Reprendre ».
-        guard videoId == self.videoId, !(isClosed && reachedCredits) else { return }
+        guard videoId == self.videoId, !(isClosed && reachedCredits), !isLive else { return }
         lastOffset = offset
         reachedCredits = duration > 0 && Double(offset) >= Double(duration) * SeriesGuide.creditsThreshold
         hasPlayedCurrent = true
@@ -165,10 +177,20 @@ final class PlaybackSession: Identifiable {
         Task {
             await library.recordProgress(
                 metaId: meta.id, type: type, name: title, poster: meta.poster,
-                videoId: videoId, timeOffsetMs: offset, durationMs: duration, videos: meta.videos ?? []
+                videoId: videoId, timeOffsetMs: offset, durationMs: duration, videos: meta.videos ?? [],
+                keepingPlace: keepsPlace
             )
         }
         if isClosed { recordFinish() }
+    }
+
+    /// Une chaîne en direct n'a pas de position à reprendre.
+    private var isLive: Bool { type == "tv" }
+
+    /// Message vidéo de l'add-on au lieu du titre (voir `isPlaceholder`).
+    func playerDidGetPlaceholder() {
+        sawPlaceholder = true
+        playerDidFail()
     }
 
     /// La source a échoué : la suivante prend le relais, à la même position.
@@ -185,7 +207,7 @@ final class PlaybackSession: Identifiable {
               let next = candidates.first(where: { !failedIds.contains($0.id) && $0.info.isCached != false })
                 ?? candidates.first(where: { !failedIds.contains($0.id) }) else {
             request = nil
-            phase = .failed(.allFailed)
+            phase = .failed(sawPlaceholder ? .notReady : .allFailed)
             return
         }
         notice = "Cette source ne répond pas. Essai de la suivante…"
@@ -197,6 +219,7 @@ final class PlaybackSession: Identifiable {
     private func search(ignoringRelease: Bool = false) {
         work?.cancel()
         phase = .searching
+        sawPlaceholder = false
         if !ignoringRelease, requestedStream == nil, let date = releaseDate, date > Date() {
             phase = .failed(.upcoming(date))
             return
@@ -273,9 +296,16 @@ final class PlaybackSession: Identifiable {
             url: url, metaId: meta.id, type: type, name: title, poster: meta.poster,
             videoId: videoId, resumeOffsetMs: offset, subtitles: subtitles,
             providerBase: ranked.stream.sourceBase, episodeTitle: episodeLine,
-            background: meta.background, logo: meta.logo
+            background: meta.background, logo: meta.logo, expectedMs: expectedMs
         )
         phase = .playing
+    }
+
+    /// Durée attendue : l'annonce, ou celle déjà mesurée pour cette vidéo.
+    private var expectedMs: UInt64? {
+        let state = library.item(for: meta.id)?.state
+        return [DurationLabel.milliseconds(meta.runtime), state?.videoId == videoId ? state?.duration : nil]
+            .compactMap { $0 }.max()
     }
 
     private func recordFinish() {
@@ -319,8 +349,14 @@ final class PlaybackCenter {
         // Une autre lecture a pu être lancée pendant ce chargement.
         guard !Task.isCancelled, session == nil else { return }
         if item.type == "series" {
-            guard let target = SeriesGuide(videos: meta.videos ?? [], state: item.state).target else { return }
-            play(meta, video: target.video, resumeMs: target.resumeMs)
+            let guide = SeriesGuide(videos: meta.videos ?? [], state: item.state)
+            if let current = MetaVideo(inProgress: item.state), !guide.videos.contains(where: { $0.id == current.id }) {
+                // Épisode inconnu de cet add-on (autre numérotation) : on le
+                // reprend quand même, plutôt que de repartir au premier.
+                play(meta, video: current, resumeMs: item.state.timeOffset)
+            } else if let target = guide.target {
+                play(meta, video: target.video, resumeMs: target.resumeMs)
+            }
         } else {
             play(meta, resumeMs: item.progress >= SeriesGuide.creditsThreshold ? 0 : item.state.timeOffset)
         }

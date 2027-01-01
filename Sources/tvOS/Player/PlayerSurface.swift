@@ -53,6 +53,7 @@ final class TVPlayerViewController: VLCPlayerCoreController {
             onProgress: { session.playerDidProgress(videoId: $0, offset: $1, duration: $2) },
             onEnded: { if !session.playerDidEnd() { onClose() } },
             onFailed: { session.playerDidFail() },
+            onPlaceholder: { session.playerDidGetPlaceholder() },
             onClose: onClose
         ))
     }

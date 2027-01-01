@@ -89,20 +89,20 @@ struct FailureStage: View {
                     message(failure.message)
                 }
                 HStack(spacing: 22) {
-                    if failure == .allFailed {
+                    if failure.isAboutSources {
                         Button("Réessayer") { session.searchAnyway() }.buttonStyle(PillButtonStyle(role: .primary))
                         Button("Retour", action: onClose).buttonStyle(PillButtonStyle())
                     } else {
                         Button(upcomingDate == nil ? "Retour" : "D’accord", action: onClose)
                             .buttonStyle(PillButtonStyle(role: .primary))
                     }
-                    if failure != .noProvider, failure != .allFailed {
+                    if failure != .noProvider, !failure.isAboutSources {
                         Button(upcomingDate == nil ? "Réessayer" : "Chercher quand même") { session.searchAnyway() }
                             .buttonStyle(PillButtonStyle())
                     }
                 }
                 .padding(.top, 10)
-                if failure == .allFailed, !session.candidates.isEmpty { alternatives }
+                if failure.isAboutSources, !session.candidates.isEmpty { alternatives }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Stage.margin + 40)

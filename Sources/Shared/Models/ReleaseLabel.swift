@@ -73,7 +73,15 @@ enum DurationLabel {
 
     /// « 142 min » (Cinemeta) → « 2 h 22 ».
     static func runtime(_ raw: String?) -> String? {
-        guard let raw, let value = Int(raw.prefix { $0.isNumber }), value > 0 else { return raw }
-        return minutes(ms: UInt64(value) * 60_000)
+        milliseconds(raw).map(minutes(ms:)) ?? raw
+    }
+
+    /// « 142 min », « 2h 22min », « 2 h » ou « 142 » → millisecondes.
+    static func milliseconds(_ raw: String?) -> UInt64? {
+        guard let raw else { return nil }
+        let parts = raw.lowercased().split { !$0.isNumber && !$0.isLetter }.joined()
+        guard let match = parts.firstMatch(of: /^(?:(\d{1,3})h[a-z]*)?(?:(\d{1,4})(?:m[a-z]*)?)?/) else { return nil }
+        let total = (match.1.flatMap { UInt64($0) } ?? 0) * 60 + (match.2.flatMap { UInt64($0) } ?? 0)
+        return total > 0 ? total * 60_000 : nil
     }
 }

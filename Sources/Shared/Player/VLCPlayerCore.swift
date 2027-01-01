@@ -44,6 +44,11 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     private var lastReportedMs: UInt64 = 0
     /// Dernière position réelle : en fin de média, VLC remet la sienne à zéro.
     private var lastKnownMs: UInt64 = 0
+    /// Faux tant que la reprise demandée n'est pas atteinte : sur une source qui
+    /// ne sait pas se déplacer, VLC ignore le saut sans le dire, et enregistrer
+    /// les premières secondes effacerait la vraie position.
+    private var isPositionTrusted = true
+    private var isRejected = false
 
     /// Cible d'un saut en attente : plusieurs appuis rapprochés s'additionnent,
     /// puis un seul déplacement part vers le réseau.
@@ -150,6 +155,8 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         didApplyPrefs = false
         lastReportedMs = 0
         lastKnownMs = 0
+        isPositionTrusted = request.resumeOffsetMs == 0
+        isRejected = false
         pendingSeekMs = nil
         isSeekSettling = false
         seekWork?.cancel()
@@ -181,8 +188,14 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         seek(toMs: UInt64(min(max(0, origin + Int64(seconds) * 1000), limit)), delay: 0.35)
     }
 
-    /// Va à une position exacte, après un court délai pour grouper les demandes.
+    /// Va à une position choisie par la personne, après un court délai pour
+    /// grouper les demandes.
     func seek(toMs target: UInt64, delay: TimeInterval = 0) {
+        isPositionTrusted = true
+        move(toMs: target, delay: delay)
+    }
+
+    private func move(toMs target: UInt64, delay: TimeInterval = 0) {
         pendingSeekMs = target
         isSeekSettling = true
         seekWork?.cancel()
@@ -373,7 +386,7 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
 
     func reportProgress() {
         let time = positionMs
-        guard time > 0, !isShutDown else { return }
+        guard time > 0, !isShutDown, !isRejected, isPositionTrusted else { return }
         lastReportedMs = time
         events.onProgress(currentRequest.videoId, time, durationMs)
     }
@@ -388,6 +401,7 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     // MARK: - VLCMediaPlayerDelegate
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
+        guard !isRejected else { return }
         switch player.state {
         case .buffering, .opening:
             if !hasRenderedFirstFrame { spinner.startAnimating() }
@@ -395,7 +409,7 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         case .playing:
             if !didResume, currentRequest.resumeOffsetMs > 0 {
                 didResume = true
-                seek(toMs: currentRequest.resumeOffsetMs)
+                move(toMs: currentRequest.resumeOffsetMs)
             }
             if !didApplyPrefs {
                 didApplyPrefs = true
@@ -408,12 +422,14 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
             spinner.stopAnimating(); events.onFailed()
         case .ended:
             spinner.stopAnimating()
-            if !hasRenderedFirstFrame {
+            if rejectsPlaceholder() {
+                return
+            } else if !hasRenderedFirstFrame {
                 events.onFailed()           // rien montré : la source a échoué
             } else if wasCutShort {
                 // VLC annonce aussi la « fin » quand le réseau lâche : la
                 // position est gardée, et la lecture reprend ailleurs.
-                events.onProgress(currentRequest.videoId, lastKnownMs, durationMs)
+                if isPositionTrusted { events.onProgress(currentRequest.videoId, lastKnownMs, durationMs) }
                 events.onFailed()
             } else {
                 reportEnd(); events.onEnded()
@@ -426,6 +442,9 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        guard !isRejected else { return }
+        // Deux secondes de recul : certains flux annoncent d'abord une durée trop courte.
+        if currentMs > 2_000, rejectsPlaceholder() { return }
         if currentMs > 0, !hasRenderedFirstFrame {
             hasRenderedFirstFrame = true
             spinner.stopAnimating()
@@ -434,18 +453,28 @@ class VLCPlayerCoreController: UIViewController, VLCMediaPlayerDelegate {
         onBufferingChanged(isBuffering: false)
         if pendingSeekMs != nil, !isSeekSettling { pendingSeekMs = nil }
         if positionMs > 0 { lastKnownMs = positionMs }
+        if pendingSeekMs == nil, currentMs + 15_000 >= currentRequest.resumeOffsetMs { isPositionTrusted = true }
         onTimeUpdate(currentMs: positionMs, durationMs: durationMs, position: ratio(of: positionMs))
         if abs(Int64(positionMs) - Int64(lastReportedMs)) > 20_000 { reportProgress() }
     }
 
+    private func rejectsPlaceholder() -> Bool {
+        guard currentRequest.isPlaceholder(durationMs: durationMs) else { return false }
+        isRejected = true
+        (events.onPlaceholder ?? events.onFailed)()
+        return true
+    }
+
+    /// Durée inconnue : on ne peut pas affirmer que c'est fini.
     private var wasCutShort: Bool {
-        durationMs > 0 && Double(lastKnownMs) < Double(durationMs) * SeriesGuide.creditsThreshold
+        let total = durationMs > 0 ? durationMs : currentRequest.expectedMs ?? .max
+        return Double(lastKnownMs) < Double(total) * SeriesGuide.creditsThreshold
     }
 
     /// La dernière position date d'un peu avant la fin : on enregistre la durée.
     private func reportEnd() {
-        let end = durationMs > 0 ? durationMs : lastReportedMs
-        guard end > 0 else { return }
+        let end = durationMs > 0 ? durationMs : lastKnownMs
+        guard end > 0, isPositionTrusted else { return }
         events.onProgress(currentRequest.videoId, end, end)
     }
 }
@@ -455,5 +484,7 @@ struct PlayerEvents {
     var onProgress: (_ videoId: String, _ offsetMs: UInt64, _ durationMs: UInt64) -> Void = { _, _, _ in }
     var onEnded: () -> Void = {}
     var onFailed: () -> Void = {}
+    /// Vidéo d'information à la place du titre. Sans réponse : compte comme un échec.
+    var onPlaceholder: (() -> Void)?
     var onClose: () -> Void = {}
 }

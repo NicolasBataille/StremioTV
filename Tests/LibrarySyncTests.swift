@@ -11,11 +11,11 @@ final class LibrarySyncTests: XCTestCase {
 
     override func setUp() async throws { FakeAccount.reset() }
 
-    private func makeStore(freshness: TimeInterval = 300) -> LibraryStore {
+    private func makeStore() -> LibraryStore {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FakeAccount.self]
         return LibraryStore(api: StremioAPIClient(session: URLSession(configuration: configuration)),
-                            freshness: freshness, authKey: { [weak self] in self?.key })
+                            authKey: { [weak self] in self?.key })
     }
 
     private func film(offset: Int = 0, duration: Int = 100_000) -> [String: Any] {
@@ -73,7 +73,7 @@ final class LibrarySyncTests: XCTestCase {
 
     func testProgressMadeOnAnotherDeviceIsNotOverwritten() async {
         FakeAccount.items["tt1"] = film(offset: 10_000)
-        let store = makeStore(freshness: 0)
+        let store = makeStore()
         await store.refresh()
         FakeAccount.items["tt1"] = film(offset: 60_000)      // regardé ailleurs
         await store.setSaved(metaId: "tt1", type: "movie", name: "Film", poster: nil, saved: true)
@@ -91,6 +91,80 @@ final class LibrarySyncTests: XCTestCase {
         await watch(store, 40_000)
         XCTAssertEqual(FakeAccount.reads, reads + 1)
         XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 40_000)
+    }
+
+    /// Sortie de veille sans réseau : l'app ignore qu'un film est à 1 h 20, le
+    /// lance au début, puis découvre la vraie position au premier envoi.
+    func testUnknownPositionFoundOnTheAccountIsKept() async throws {
+        FakeAccount.items["tt1"] = film(offset: 80_000)
+        FakeAccount.failsReads = true
+        let store = makeStore()
+        await store.refresh()
+        let session = try await play(store)
+        FakeAccount.failsReads = false
+        session.playerDidProgress(videoId: "tt1", offset: 20_000, duration: 100_000)
+        try await eventually { FakeAccount.reads == 2 && store.item(for: "tt1")?.state.timeOffset == 80_000 }
+        XCTAssertEqual(FakeAccount.puts, 0)
+        session.playerDidProgress(videoId: "tt1", offset: 84_000, duration: 100_000)
+        try await eventually { self.state("tt1")["timeOffset"] as? Int == 84_000 }
+    }
+
+    func testOpeningATitleReadsItWhenTheLibraryCouldNotBe() async {
+        FakeAccount.items["tt1"] = film(offset: 80_000)
+        FakeAccount.failsReads = true
+        let store = makeStore()
+        await store.refresh()
+        XCTAssertFalse(store.isRead("tt1"))
+        FakeAccount.failsReads = false
+        await store.ensureRead("tt1")
+        XCTAssertEqual(store.item(for: "tt1")?.state.timeOffset, 80_000)
+    }
+
+    /// Saison cochée depuis le téléphone pendant que la télé lit un épisode.
+    func testChangesMadeElsewhereDuringPlaybackSurvive() async {
+        FakeAccount.items["tt1"] = film()
+        let store = makeStore()
+        await store.refresh()
+        await watch(store, 20_000)
+        var changed = FakeAccount.items["tt1"]!
+        var changedState = state("tt1")
+        changedState["watched"] = "coché ailleurs"
+        changed["state"] = changedState
+        changed["_mtime"] = "2099-01-01T00:00:00.000Z"
+        FakeAccount.items["tt1"] = changed
+        await watch(store, 40_000)
+        XCTAssertEqual(state("tt1")["watched"] as? String, "coché ailleurs")
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 40_000)
+    }
+
+    /// Réécrire un champ qu'on n'a pas su lire reviendrait à l'effacer.
+    func testUnreadableItemIsNeverRewritten() async {
+        var item = film()
+        var itemState = item["state"] as! [String: Any]
+        itemState["overallTimeWatched"] = "beaucoup"
+        item["state"] = itemState
+        FakeAccount.items["tt1"] = item
+        FakeAccount.items["tt3"] = ["_id": 3]
+        FakeAccount.items["tt4"] = ["_id": "tt4", "name": "Autre", "type": "movie", "_mtime": "2026-01-01T00:00:00Z"]
+        let store = makeStore()
+        await store.refresh()
+        XCTAssertEqual(Set(store.items.map(\.id)), ["tt1", "tt4"], "un élément illisible n'empêche pas les autres")
+        await watch(store, 20_000)
+        await store.setSaved(metaId: "tt3", type: "movie", name: "Film", poster: nil, saved: true)
+        XCTAssertEqual(FakeAccount.puts, 0)
+    }
+
+    func testAnotherAccountStartsFromNothing() async {
+        FakeAccount.items["tt1"] = film(offset: 50_000)
+        let store = makeStore()
+        await store.refresh()
+        await watch(store, 60_000)
+        store.clear()
+        key = "autre-compte"
+        FakeAccount.items = [:]
+        await watch(store, 20_000)
+        XCTAssertEqual(state("tt1")["timesWatched"] as? Int, 0)
+        XCTAssertEqual(FakeAccount.items["tt1"]?["temp"] as? Bool, true)
     }
 
     /// Une clé peut rester dans le Trousseau alors qu'on navigue sans compte.
@@ -237,6 +311,53 @@ final class LibrarySyncTests: XCTestCase {
         try await eventually { self.state("tt1")["timeOffset"] as? Int == 52_000 }
     }
 
+    /// Clips d'erreur des add-ons debrid : 30 s pile (mesuré sur Torrentio).
+    func testDebridMessageIsNotTakenForTheTitle() {
+        func request(resume: UInt64 = 0, expected: UInt64?) -> PlaybackRequest {
+            PlaybackRequest(url: URL(string: "https://video.stub/a.mp4")!, metaId: "tt1", type: "series", name: "", poster: nil,
+                            videoId: "tt1:1:1", resumeOffsetMs: resume, subtitles: [], expectedMs: expected)
+        }
+        XCTAssertTrue(request(expected: 45 * 60_000).isPlaceholder(durationMs: 30_000))
+        XCTAssertTrue(request(expected: nil).isPlaceholder(durationMs: 30_000))
+        XCTAssertTrue(request(resume: 30 * 60_000, expected: nil).isPlaceholder(durationMs: 120_000))
+        XCTAssertTrue(request(expected: 30_000).isPlaceholder(durationMs: 30_000), "durée faussée par un ancien clip")
+        XCTAssertFalse(request(expected: 45 * 60_000).isPlaceholder(durationMs: 0), "durée pas encore connue")
+        XCTAssertFalse(request(expected: 45 * 60_000).isPlaceholder(durationMs: 44 * 60_000))
+        XCTAssertFalse(request(expected: 3 * 60_000).isPlaceholder(durationMs: 110_000), "vrai court métrage")
+        XCTAssertFalse(request(resume: 20 * 60_000, expected: nil).isPlaceholder(durationMs: 45 * 60_000))
+    }
+
+    func testDebridMessageLeavesTheAccountAloneAndIsExplained() async throws {
+        FakeAccount.items["tt1"] = film(offset: 40_000)
+        let store = makeStore()
+        await store.refresh()
+        let session = try await play(store, resumeMs: 40_000)
+        session.playerDidGetPlaceholder()
+        XCTAssertEqual(session.phase, .failed(.notReady))
+        session.close()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(FakeAccount.puts, 0)
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 40_000)
+    }
+
+    func testRuntimeFormatsAreUnderstood() {
+        XCTAssertEqual(DurationLabel.milliseconds("142 min"), 142 * 60_000)
+        XCTAssertEqual(DurationLabel.milliseconds("2h 22min"), 142 * 60_000)
+        XCTAssertEqual(DurationLabel.milliseconds("2 h"), 120 * 60_000)
+        XCTAssertEqual(DurationLabel.milliseconds("45"), 45 * 60_000)
+        XCTAssertNil(DurationLabel.milliseconds("inconnue"))
+        XCTAssertEqual(DurationLabel.runtime("1h 05min"), "1 h 05")
+    }
+
+    func testEpisodeKnownOnlyByTheAccountCanBeResumed() {
+        let state = LibraryItemState(timeOffset: 60_000, duration: 100_000, videoId: "tt1:2:5")
+        let video = MetaVideo(inProgress: state)
+        XCTAssertEqual(video?.id, "tt1:2:5")
+        XCTAssertEqual(video?.season, 2)
+        XCTAssertEqual(video?.episode, 5)
+        XCTAssertNil(MetaVideo(inProgress: LibraryItemState(timeOffset: 1, videoId: "tt1:2:5")))
+    }
+
     func testCutStreamIsRetriedOnceAtTheSamePosition() async throws {
         FakeAccount.items["tt1"] = film()
         let session = try await play(makeStore())
@@ -249,6 +370,7 @@ final class LibrarySyncTests: XCTestCase {
         session.playerDidProgress(videoId: "tt1", offset: 41_000, duration: 100_000)
         session.playerDidFail()
         XCTAssertEqual(session.phase, .failed(.allFailed))
+        try await eventually { FakeAccount.puts == 2 && self.state("tt1")["timeOffset"] as? Int == 41_000 }
     }
 }
 

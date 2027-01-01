@@ -150,6 +150,15 @@ struct MetaVideo: Codable, Sendable, Identifiable, Hashable {
 }
 
 extension MetaVideo {
+    /// Épisode en cours d'après le compte seul (`tt123:2:5`).
+    init?(inProgress state: LibraryItemState) {
+        guard let id = state.videoId, state.timeOffset > 1 else { return nil }
+        let parts = id.split(separator: ":")
+        let numbers = parts.count >= 3 ? parts.suffix(2).compactMap { Int($0) } : []
+        self.init(id: id, title: nil, season: numbers.count == 2 ? numbers[0] : nil,
+                  episode: numbers.count == 2 ? numbers[1] : nil, released: nil, thumbnail: nil)
+    }
+
     /// La spécification prévoit `title` et `episode`, mais Cinemeta envoie
     /// `name` et `number` : on accepte les deux.
     init(from decoder: Decoder) throws {

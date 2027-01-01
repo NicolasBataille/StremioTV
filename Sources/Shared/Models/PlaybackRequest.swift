@@ -17,4 +17,16 @@ struct PlaybackRequest: Identifiable {
     var episodeTitle: String? = nil     // « S2 · É6  Poissons », sous le titre
     var background: String? = nil
     var logo: String? = nil
+    var expectedMs: UInt64? = nil       // durée annoncée du titre, si connue
+
+    /// Quand une source n'est pas prête (abonnement debrid expiré, limite
+    /// atteinte, fichier en préparation), l'add-on sert à sa place une vraie
+    /// vidéo de quelques dizaines de secondes. La prendre pour l'épisode
+    /// effacerait la reprise et le marquerait vu, puis le suivant, etc.
+    func isPlaceholder(durationMs: UInt64) -> Bool {
+        guard durationMs > 0 else { return false }
+        if resumeOffsetMs >= durationMs { return true }
+        guard let expectedMs, expectedMs >= 60_000 else { return durationMs < 60_000 }
+        return durationMs < 120_000 && expectedMs > durationMs * 4
+    }
 }

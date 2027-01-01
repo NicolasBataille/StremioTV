@@ -54,14 +54,24 @@ struct StremioAPIClient {
 
     // MARK: - Bibliothèque (datastore — pas de tag "type" dans le body)
 
-    /// Toute la bibliothèque, ou seulement les titres demandés.
-    func libraryGet(authKey: String, ids: [String]? = nil) async throws -> [LibraryItem] {
-        struct Body: Encodable { let authKey: String; let collection: String; let ids: [String]; let all: Bool }
-        return try await postEncodable(
-            "datastoreGet",
-            body: Body(authKey: authKey, collection: "libraryItem", ids: ids ?? [], all: ids == nil),
-            as: [LibraryItem].self
-        )
+    private struct LibraryQuery: Encodable {
+        let authKey: String
+        var collection = "libraryItem"
+        let ids: [String]
+        let all: Bool
+    }
+
+    /// Toute la bibliothèque. Un élément illisible n'empêche pas les autres.
+    func libraryGet(authKey: String) async throws -> [LibraryItem] {
+        try await postEncodable("datastoreGet", body: LibraryQuery(authKey: authKey, ids: [], all: true),
+                                as: [Lossy<LibraryItem>].self).compactMap(\.value)
+    }
+
+    /// Un seul titre, `nil` s'il n'est pas sur le compte. Illisible, c'est une
+    /// erreur : le croire absent ferait écrire un élément vierge par-dessus.
+    func libraryItem(_ id: String, authKey: String) async throws -> LibraryItem? {
+        try await postEncodable("datastoreGet", body: LibraryQuery(authKey: authKey, ids: [id], all: false),
+                                as: [LibraryItem].self).first { $0.id == id }
     }
 
     /// `true` si le serveur a accepté l'envoi.

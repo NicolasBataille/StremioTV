@@ -42,6 +42,7 @@ struct DetailView: View {
             withAnimation(.easeInOut(duration: 0.35)) { episodesInView = field != .play }
         }
         .task { await model.loadMeta(preview: preview, addons: repo.addons) }
+        .task { await library.ensureRead(preview.id) }
     }
 
     private var backdrop: some View {

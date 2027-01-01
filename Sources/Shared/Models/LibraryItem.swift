@@ -16,6 +16,8 @@ struct LibraryItem: Codable, Sendable, Identifiable {
     var state: LibraryItemState
     /// Champs que l'app ne lit pas (`behaviorHints`…), rendus tels quels au compte.
     private var unknown: [String: JSONValue] = [:]
+    /// Faux si un champ connu était illisible : le réécrire l'effacerait.
+    private(set) var isIntact = true
 
     enum CodingKeys: String, CodingKey {
         case id = "_id", name, type, poster, posterShape, removed, temp
@@ -84,16 +86,18 @@ struct LibraryItem: Codable, Sendable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        var intact = true
         id = try c.decode(String.self, forKey: .id)
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        type = (try? c.decode(String.self, forKey: .type)) ?? "other"
-        poster = try? c.decode(String.self, forKey: .poster)
-        posterShape = try? c.decode(String.self, forKey: .posterShape)
-        removed = (try? c.decode(Bool.self, forKey: .removed)) ?? false
-        temp = (try? c.decode(Bool.self, forKey: .temp)) ?? false
-        ctime = try? c.decode(String.self, forKey: .ctime)
-        mtime = (try? c.decode(String.self, forKey: .mtime)) ?? ""
-        state = (try? c.decode(LibraryItemState.self, forKey: .state)) ?? LibraryItemState()
+        name = c.read(String.self, .name, &intact) ?? ""
+        type = c.read(String.self, .type, &intact) ?? "other"
+        poster = c.read(String.self, .poster, &intact)
+        posterShape = c.read(String.self, .posterShape, &intact)
+        removed = c.read(Bool.self, .removed, &intact) ?? false
+        temp = c.read(Bool.self, .temp, &intact) ?? false
+        ctime = c.read(String.self, .ctime, &intact)
+        mtime = c.read(String.self, .mtime, &intact) ?? ""
+        state = c.read(LibraryItemState.self, .state, &intact) ?? LibraryItemState()
+        isIntact = intact && state.isIntact
         unknown = JSONValue.fields(of: decoder, except: Self.knownKeys)
     }
 
@@ -122,13 +126,21 @@ extension LibraryItem {
     /// lecture (le lecteur en envoie une toutes les 20 s).
     private static let longestTick: UInt64 = 25_000
 
-    mutating func recordProgress(videoId: String?, offset: UInt64, duration: UInt64, videos: [MetaVideo], now: Date = Date()) {
+    /// `keepingPlace` : position du compte inconnue au lancement. Une lecture en
+    /// cours plus avancée, ou sur un autre épisode, n'est alors pas remplacée
+    /// (renvoie `false`).
+    mutating func recordProgress(videoId: String?, offset: UInt64, duration: UInt64, videos: [MetaVideo],
+                                 keepingPlace: Bool = false, now: Date = Date()) -> Bool {
+        let isNewVideo = videoId != nil && state.videoId != videoId
+        if keepingPlace, state.timeOffset > 1, isNewVideo || state.timeOffset > offset { return false }
+
         state.lastWatched = DateParsing.nowString(now)
-        if let videoId, state.videoId != videoId {
+        if isNewVideo {
             state.videoId = videoId
             state.overallTimeWatched += state.timeWatched
             state.timeWatched = 0
             state.flaggedWatched = 0
+            state.duration = duration
         } else if offset > state.timeOffset, offset - state.timeOffset <= Self.longestTick {
             state.timeWatched += offset - state.timeOffset
             state.overallTimeWatched += offset - state.timeOffset
@@ -141,6 +153,7 @@ extension LibraryItem {
 
         if temp, state.timesWatched == 0 { removed = true }
         if removed { temp = true }
+        return true
     }
 
     /// Film : compté une fois. Série : l'épisode est coché dans `watched` ; si
@@ -180,6 +193,7 @@ struct LibraryItemState: Codable, Sendable {
     var watched: String?
     var noNotif: Bool?
     private var unknown: [String: JSONValue] = [:]
+    fileprivate private(set) var isIntact = true
 
     enum CodingKeys: String, CodingKey {
         case lastWatched, timeWatched, timeOffset, overallTimeWatched
@@ -208,16 +222,18 @@ struct LibraryItemState: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        lastWatched = try? c.decode(String.self, forKey: .lastWatched)
-        timeWatched = (try? c.decode(UInt64.self, forKey: .timeWatched)) ?? 0
-        timeOffset = (try? c.decode(UInt64.self, forKey: .timeOffset)) ?? 0
-        overallTimeWatched = (try? c.decode(UInt64.self, forKey: .overallTimeWatched)) ?? 0
-        timesWatched = (try? c.decode(UInt32.self, forKey: .timesWatched)) ?? 0
-        flaggedWatched = (try? c.decode(UInt32.self, forKey: .flaggedWatched)) ?? 0
-        duration = (try? c.decode(UInt64.self, forKey: .duration)) ?? 0
-        videoId = try? c.decode(String.self, forKey: .videoId)
-        watched = try? c.decode(String.self, forKey: .watched)
-        noNotif = try? c.decode(Bool.self, forKey: .noNotif)
+        var intact = true
+        lastWatched = c.read(String.self, .lastWatched, &intact)
+        timeWatched = c.read(UInt64.self, .timeWatched, &intact) ?? 0
+        timeOffset = c.read(UInt64.self, .timeOffset, &intact) ?? 0
+        overallTimeWatched = c.read(UInt64.self, .overallTimeWatched, &intact) ?? 0
+        timesWatched = c.read(UInt32.self, .timesWatched, &intact) ?? 0
+        flaggedWatched = c.read(UInt32.self, .flaggedWatched, &intact) ?? 0
+        duration = c.read(UInt64.self, .duration, &intact) ?? 0
+        videoId = c.read(String.self, .videoId, &intact)
+        watched = c.read(String.self, .watched, &intact)
+        noNotif = c.read(Bool.self, .noNotif, &intact)
+        isIntact = intact
         unknown = JSONValue.fields(of: decoder, except: Self.knownKeys)
     }
 
@@ -234,6 +250,17 @@ struct LibraryItemState: Codable, Sendable {
         try c.encodeIfPresent(videoId, forKey: .videoId)
         try c.encodeIfPresent(watched, forKey: .watched)
         try c.encodeIfPresent(noNotif, forKey: .noNotif)
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// Champ absent ou nul : `nil`. Présent mais illisible : `nil`, et l'élément
+    /// n'est plus intact.
+    func read<T: Decodable>(_ type: T.Type, _ key: Key, _ isIntact: inout Bool) -> T? {
+        guard contains(key), (try? decodeNil(forKey: key)) != true else { return nil }
+        if let value = try? decode(type, forKey: key) { return value }
+        isIntact = false
+        return nil
     }
 }
 
