@@ -29,7 +29,7 @@ final class SessionStore {
     private(set) var email: String?
 
     init() {
-        library.episodes = { [repository] id in
+        library.loadEpisodes = { [repository] id in
             let model = DetailViewModel()
             await model.loadMeta(preview: MetaPreview(id: id, type: "series", name: "", poster: nil, posterShape: nil,
                                                       background: nil, description: nil), addons: repository.addons)
@@ -103,9 +103,10 @@ final class SessionStore {
         errorMessage = nil
         // Sans l'adresse, on ne saurait pas si c'est toujours le même compte, et
         // ce qui attend d'être envoyé serait jeté : on insiste.
-        for attempt in 1...3 {
+        let attempts = library.hasUnsentChanges ? 3 : 1
+        for attempt in 1...attempts {
             if let auth = try? await api.loginWithToken(key) { return await finishLogin(auth) }
-            if attempt < 3 { try? await Task.sleep(for: .seconds(attempt)) }
+            if attempt < attempts { try? await Task.sleep(for: .seconds(attempt)) }
         }
         await finishLogin(AuthResponse(authKey: key, user: nil))
     }

@@ -23,12 +23,15 @@ final class LibraryStore {
     @ObservationIgnored var usesAccount = true
     /// Épisodes d'une série, dans l'ordre du champ `watched`. Regardée depuis
     /// « Téléchargements » sans réseau, on ne les connaissait pas.
-    @ObservationIgnored var episodes: (_ metaId: String) async -> [String] = { _ in [] }
+    @ObservationIgnored var loadEpisodes: ((_ metaId: String) async -> [String])?
+    @ObservationIgnored private var knownEpisodes: [String: [String]] = [:]
+    @ObservationIgnored private var episodeFailures: [String: Int] = [:]
 
     @ObservationIgnored private let api: StremioAPIClient
     @ObservationIgnored private let readAuthKey: () -> String?
     @ObservationIgnored private let unsent: UnsentChanges
     private var authKey: String? { usesAccount ? readAuthKey() : nil }
+    var hasUnsentChanges: Bool { !unsent.isEmpty }
 
     /// Dernières versions acceptées par le compte : une réponse plus ancienne
     /// (partie avant, ou servie par une copie en retard) ne les remplace pas.
@@ -225,6 +228,7 @@ final class LibraryStore {
         videoId: String?, timeOffsetMs: UInt64, durationMs: UInt64, videos: [MetaVideo] = [],
         keepingPlace: Bool = false
     ) async {
+        if !videos.isEmpty { knownEpisodes[metaId] = WatchedField.order(videos) }
         await change(metaId, type: type, name: name, poster: poster, .progress(.init(
             videoId: videoId, startMs: timeOffsetMs, offsetMs: timeOffsetMs, durationMs: durationMs,
             keepsPlace: keepingPlace, episodes: type == "series" ? WatchedField.order(videos) : [],
@@ -281,16 +285,18 @@ final class LibraryStore {
             if !isSettled { retryLater() }
         }
         guard authKey == key, !changes.isEmpty else { isSettled = authKey == key; return }
-        let found: LibraryItem?
-        do { found = try await api.libraryItem(id, authKey: key) } catch { return }
+        var found: LibraryItem?
+        do {
+            found = try await api.libraryItem(id, authKey: key)
+            if changes.contains(where: \.lacksEpisodes), loadEpisodes != nil {
+                guard await findEpisodes(id) else { return }
+                for index in changes.indices { changes[index].fill(knownEpisodes[id] ?? []) }
+                // Il a pu se passer du temps : on repart de la dernière version.
+                found = try await api.libraryItem(id, authKey: key)
+            }
+        } catch { return }
         guard authKey == key else { return }
         let known = found.map(newest) ?? confirmed[id]
-        for index in changes.indices.dropLast(isLive ? 1 : 0) where changes[index].type == "series" {
-            guard case .progress(var viewing) = changes[index].action, viewing.episodes.isEmpty else { continue }
-            viewing.episodes = await episodes(id)
-            changes[index].action = .progress(viewing)
-        }
-        guard authKey == key else { return }
         // Illisible en partie : le réécrire effacerait ce qu'on n'a pas su lire.
         guard known?.isIntact ?? true, let item = merged(known, changes, isLive: isLive) else {
             isSettled = true
@@ -302,6 +308,16 @@ final class LibraryStore {
         isSettled = accepted
         if accepted { confirmed[id] = item; acceptedAt[id] = Date() }
         if pending[id] == 1 { upsert(item) }
+    }
+
+    /// Sans eux, l'épisode ne serait jamais coché. Faux : à retenter plus tard ;
+    /// après trois échecs, la position part quand même.
+    private func findEpisodes(_ id: String) async -> Bool {
+        if knownEpisodes[id] != nil || episodeFailures[id, default: 0] >= 3 { return true }
+        let found = await loadEpisodes?(id) ?? []
+        if !found.isEmpty { knownEpisodes[id] = found; return true }
+        episodeFailures[id, default: 0] += 1
+        return false
     }
 
     private func upsert(_ item: LibraryItem) {

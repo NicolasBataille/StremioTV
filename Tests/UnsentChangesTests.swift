@@ -222,6 +222,22 @@ final class UnsentChangesTests: XCTestCase {
         XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 0)
     }
 
+    /// Déjà vu autrefois (position à zéro), commencé dans l'avion, puis terminé le
+    /// soir sur la télé : la position est de nouveau zéro, mais il a été regardé depuis.
+    func testFilmFinishedElsewhereAfterwardsDoesNotComeBack() async {
+        put("tt1", "movie", ["timeOffset": 0, "duration": 200_000, "video_id": "tt1", "lastWatched": "2026-05-01T00:00:00.000Z"])
+        let store = makeStore()
+        await store.refresh()
+        StubAccount.isOffline = true
+        await watchFilm(store, [20_000, 40_000])
+        StubAccount.isOffline = false
+        put("tt1", "movie", mtime: "2099-01-01T00:00:00.000Z",
+            ["timeOffset": 0, "duration": 200_000, "video_id": "tt1", "lastWatched": "2099-01-01T00:00:00.000Z"])
+        await makeStore().refresh()
+        XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 0)
+        XCTAssertEqual(state("tt1")["lastWatched"] as? String, "2099-01-01T00:00:00.000Z")
+    }
+
     /// À la fermeture, position et « terminé » partent à la suite. App coupée entre
     /// les deux : notre propre envoi ne doit pas faire passer « terminé » pour dépassé.
     func testEndIsNotLostWhenOnlyThePositionWentThrough() async {
@@ -229,9 +245,11 @@ final class UnsentChangesTests: XCTestCase {
         let store = makeStore()
         await store.refresh()
         StubAccount.acceptedPuts = 1
-        async let position: Void = watchFilm(store, [190_000])
-        async let end: Void = store.finishPlayback(metaId: "tt1", videoId: "tt1", next: nil)
-        _ = await (position, end)
+        let position = Task { await watchFilm(store, [190_000]) }
+        while UnsentChanges(defaults: defaults).isEmpty { await Task.yield() }       // « terminé » suit, pendant l'envoi
+        await store.finishPlayback(metaId: "tt1", videoId: "tt1", next: nil)
+        await position.value
+        XCTAssertEqual(UnsentChanges(defaults: defaults).all.count, 1, "seul « terminé » attend encore")
         XCTAssertEqual(state("tt1")["timeOffset"] as? Int, 190_000)
         StubAccount.acceptedPuts = .max
         await makeStore().refresh()
@@ -250,9 +268,37 @@ final class UnsentChangesTests: XCTestCase {
         StubAccount.isOffline = false
         let restarted = makeStore()
         let order = WatchedField.order(videos)
-        restarted.episodes = { $0 == "tt2" ? order : [] }
+        restarted.loadEpisodes = { $0 == "tt2" ? order : [] }
         await restarted.refresh()
         XCTAssertEqual(watchedOnAccount, ["tt2:1:2"])
+    }
+
+    /// Le réseau revient pendant la lecture, la liste des épisodes après trois
+    /// essais seulement : rien ne part sans elle, puis l'épisode est coché.
+    func testDownloadedEpisodeIsTickedWhenTheNetworkReturnsMidway() async {
+        let store = makeStore()
+        let order = WatchedField.order(videos)
+        var attempts = 0
+        store.loadEpisodes = { _ in attempts += 1; return attempts < 3 ? [] : order }
+        for offset in stride(from: UInt64(20_000), through: 200_000, by: 20_000) {
+            StubAccount.isOffline = offset < 120_000
+            await store.recordProgress(metaId: "tt2", type: "series", name: "Série", poster: nil, videoId: "tt2:1:2",
+                                       timeOffsetMs: offset, durationMs: 200_000)
+        }
+        XCTAssertEqual(watchedOnAccount, ["tt2:1:2"])
+        XCTAssertEqual(attempts, 3, "une fois trouvée, elle n'est plus demandée")
+        XCTAssertEqual(state("tt2")["timeOffset"] as? Int, 200_000)
+    }
+
+    /// Add-on disparu : la position part quand même.
+    func testUnknownEpisodesDoNotBlockThePosition() async {
+        let store = makeStore()
+        store.loadEpisodes = { _ in [] }
+        for offset in stride(from: UInt64(20_000), through: 100_000, by: 20_000) {
+            await store.recordProgress(metaId: "tt2", type: "series", name: "Série", poster: nil, videoId: "tt2:1:2",
+                                       timeOffsetMs: offset, durationMs: 200_000)
+        }
+        XCTAssertEqual(state("tt2")["timeOffset"] as? Int, 100_000)
     }
 
     // MARK: Comptes

@@ -58,6 +58,17 @@ struct LibraryChange: Codable, Sendable {
     var action: Action
     var date: Date
 
+    var lacksEpisodes: Bool {
+        if case .progress(let viewing) = action { return type == "series" && viewing.episodes.isEmpty }
+        return false
+    }
+
+    mutating func fill(_ episodes: [String]) {
+        guard lacksEpisodes, case .progress(var viewing) = action else { return }
+        viewing.episodes = episodes
+        action = .progress(viewing)
+    }
+
     /// Élément à créer si le compte ne connaît pas le titre. Terminer ou retirer
     /// un titre absent n'a pas de sens.
     var template: LibraryItem? {
@@ -125,13 +136,14 @@ extension LibraryItem {
         return true
     }
 
-    /// Personne n'a déplacé la reprise depuis. Sans point de départ connu, on se
-    /// fie à la date du dernier visionnage ; à zéro après avoir été regardé, le
-    /// titre a été terminé ou retiré de « Reprendre ».
+    /// Personne n'a regardé ni déplacé la reprise depuis. Sans point de départ
+    /// connu, zéro après avoir été regardé veut dire terminé ailleurs, ou retiré
+    /// de « Reprendre ».
     private func isUntouched(since date: Date, origin: LibraryChange.Viewing.Place?) -> Bool {
+        let watched = state.lastWatched.flatMap(DateParsing.date)
+        if let watched, date.timeIntervalSince(watched) <= 0.002 { return false }
         if let origin { return origin == place }
-        guard let watched = state.lastWatched.flatMap(DateParsing.date) else { return state.timeOffset == 0 }
-        return state.timeOffset > 0 && date.timeIntervalSince(watched) > 0.002
+        return watched == nil ? state.timeOffset == 0 : state.timeOffset > 0
     }
 
     var place: LibraryChange.Viewing.Place { .init(videoId: state.videoId, offsetMs: state.timeOffset) }
